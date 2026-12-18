@@ -19,6 +19,7 @@ import queue
 import subprocess
 import threading
 import time
+import wave
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
@@ -92,11 +93,13 @@ class EncodeJob:
     chunk_index: int
     is_test: bool = False
     epoch: int = 0
+    audio_pcm: bytes = b""
+    audio_sample_rate: int = 44100
 
 
 @dataclass
 class RecorderStatus:
-    state: str  # "IDLE" | "TENTATIVE" | "CONFIRMED" | "PAUSED" | "STOPPED"
+    state: str  # "IDLE" | "TENTATIVE" | "CONFIRMED" | "PAUSED" | "SAFE_PAUSED" | "STOPPED"
     mode: str
     hold_remaining: float
     grace_elapsed: float
@@ -106,6 +109,176 @@ class RecorderStatus:
     preroll_frames: int
     active_frames: int
     badge_text: str
+
+
+class AudioRingBuffer:
+    """
+    Background microphone capture using sounddevice + RAM pre-roll ring buffer.
+
+    Falls back gracefully to video-only if record_audio is False, sounddevice
+    is missing, or no audio input device is accessible.
+    """
+
+    def __init__(
+        self,
+        config: ConfigManager,
+        log_callback: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        self._config = config
+        self._log_cb = log_callback
+        self._lock = threading.Lock()
+        self._stream: Any = None
+        self._sample_rate: int = 44100
+        self._warning_logged: bool = False
+        self._active_logged: bool = False
+
+        self._preroll: deque[tuple[float, bytes]] = deque()
+        self._clip_active: bool = False
+        self._clip_chunks: list[bytes] = []
+        self._test_active: bool = False
+        self._test_chunks: list[bytes] = []
+
+    def _log(self, msg: str) -> None:
+        if self._log_cb:
+            self._log_cb(msg)
+
+    def sync_with_config(self) -> None:
+        """Start or stop the sounddevice InputStream based on record_audio config."""
+        enabled = bool(self._config.get("record_audio", True))
+        if not enabled:
+            self.stop_stream(clear_buffers=True)
+            self._warning_logged = False
+            self._active_logged = False
+            return
+
+        if self._stream is not None:
+            return
+
+        try:
+            import sounddevice as sd  # type: ignore
+        except Exception as exc:
+            if not self._warning_logged:
+                self._warning_logged = True
+                self._log(
+                    f"Audio WARNING: sounddevice unavailable ({exc}) — continuing video-only."
+                )
+            return
+
+        candidate_rates = [44100, 16000]
+        try:
+            dev_info = sd.query_devices(kind="input")
+            default_sr = int(round(float(dev_info.get("default_samplerate", 44100))))
+            if default_sr not in candidate_rates and default_sr >= 8000:
+                candidate_rates.insert(1, default_sr)
+        except Exception:
+            pass
+
+        last_err: Optional[Exception] = None
+        for sr in candidate_rates:
+            try:
+                stream = sd.InputStream(
+                    samplerate=sr,
+                    channels=1,
+                    dtype="int16",
+                    callback=self._on_audio_frames,
+                )
+                stream.start()
+                with self._lock:
+                    self._stream = stream
+                    self._sample_rate = sr
+                if not self._active_logged:
+                    self._active_logged = True
+                    self._warning_logged = False
+                    self._log(f"Microphone audio capture active ({sr} Hz, mono 16-bit PCM).")
+                return
+            except Exception as exc:
+                last_err = exc
+
+        if not self._warning_logged:
+            self._warning_logged = True
+            self._log(
+                f"Audio WARNING: Could not open microphone ({last_err}) — continuing video-only."
+            )
+
+    def stop_stream(self, clear_buffers: bool = True) -> None:
+        with self._lock:
+            stream = self._stream
+            self._stream = None
+            if clear_buffers:
+                self._preroll.clear()
+                self._clip_active = False
+                self._clip_chunks.clear()
+                self._test_active = False
+                self._test_chunks.clear()
+        if stream is not None:
+            try:
+                stream.stop()
+            except Exception:
+                pass
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+    def _on_audio_frames(self, indata: np.ndarray, _frames: int, _time_info: Any, _status: Any) -> None:
+        try:
+            pcm = np.asarray(indata, dtype=np.int16).tobytes()
+        except Exception:
+            return
+        if not pcm:
+            return
+
+        now = time.monotonic()
+        preroll_secs = max(0.0, float(self._config.get("preroll_seconds", 3.0)))
+        cutoff = now - (preroll_secs + 0.5)
+
+        with self._lock:
+            if self._test_active:
+                self._test_chunks.append(pcm)
+            if self._clip_active:
+                self._clip_chunks.append(pcm)
+            else:
+                self._preroll.append((now, pcm))
+                while self._preroll and self._preroll[0][0] < cutoff:
+                    self._preroll.popleft()
+
+    def begin_clip(self, clip_start_ts: float) -> None:
+        with self._lock:
+            if self._stream is None:
+                self._clip_active = False
+                self._clip_chunks.clear()
+                self._preroll.clear()
+                return
+            matched = [chunk for ts, chunk in self._preroll if ts >= (clip_start_ts - 0.15)]
+            self._preroll.clear()
+            self._clip_chunks = matched
+            self._clip_active = True
+
+    def discard_clip(self) -> None:
+        with self._lock:
+            self._clip_active = False
+            self._clip_chunks.clear()
+
+    def finish_clip(self, rollover: bool) -> tuple[bytes, int]:
+        with self._lock:
+            pcm = b"".join(self._clip_chunks)
+            sr = self._sample_rate
+            self._clip_chunks.clear()
+            self._clip_active = bool(rollover and self._stream is not None)
+            return pcm, sr
+
+    def begin_test_clip(self) -> None:
+        with self._lock:
+            self._test_chunks.clear()
+            self._test_active = self._stream is not None
+
+    def finish_test_clip(self) -> tuple[bytes, int]:
+        with self._lock:
+            pcm = b"".join(self._test_chunks)
+            sr = self._sample_rate
+            self._test_chunks.clear()
+            self._test_active = False
+            return pcm, sr
 
 
 class ClipRecorder:
@@ -142,12 +315,15 @@ class ClipRecorder:
         self._matched_names: set[str] = set()
         self._best_confidence: float = 0.0
         self._safe_seen_during_tentative: bool = False
+        self._last_safe_seen_ts: float = 0.0
+        self._safe_paused_active: bool = False
 
         # Latest raw frame reference for on-demand 3s test clip
         self._latest_frame_bgr: Optional[np.ndarray] = None
         self._test_clip_in_progress: bool = False
 
-        # Background encoding queue
+        # Background audio capture & encoding queue
+        self._audio = AudioRingBuffer(config=config, log_callback=log_callback)
         self._encode_queue: queue.Queue[Optional[EncodeJob]] = queue.Queue()
         self._stop_event = threading.Event()
         self._encoder_thread: Optional[threading.Thread] = None
@@ -163,7 +339,8 @@ class ClipRecorder:
         return self._ffmpeg_exe, self._ffmpeg_source
 
     def start(self) -> None:
-        """Start the background H.264 FFmpeg encoder thread."""
+        """Start the background H.264 FFmpeg encoder thread and optional audio stream."""
+        self._audio.sync_with_config()
         if self._encoder_thread and self._encoder_thread.is_alive():
             return
         self._stop_event.clear()
@@ -174,8 +351,13 @@ class ClipRecorder:
         )
         self._encoder_thread.start()
 
+    def sync_audio_stream(self) -> None:
+        """Apply record_audio setting immediately without restarting the app."""
+        self._audio.sync_with_config()
+
     def stop(self) -> None:
-        """Stop encoder thread cleanly without blocking indefinitely."""
+        """Stop audio stream and encoder thread cleanly without blocking indefinitely."""
+        self._audio.stop_stream(clear_buffers=True)
         self._stop_event.set()
         self._encode_queue.put(None)
         if self._encoder_thread and self._encoder_thread.is_alive():
@@ -188,6 +370,9 @@ class ClipRecorder:
             if paused:
                 self._scrap_active_locked(reason="Paused for FaceID enrollment")
                 self._preroll.clear()
+                self._audio.discard_clip()
+                self._safe_paused_active = False
+                self._last_safe_seen_ts = 0.0
 
     def set_monitoring_active(self, active: bool) -> None:
         """
@@ -215,9 +400,12 @@ class ClipRecorder:
             self._state = "IDLE"
             self._clip_frames.clear()
             self._preroll.clear()
+            self._audio.discard_clip()
             self._matched_names.clear()
             self._best_confidence = 0.0
             self._safe_seen_during_tentative = False
+            self._last_safe_seen_ts = 0.0
+            self._safe_paused_active = False
             self._chunk_index = 1
 
             # Drain pending non-test encode jobs from the stopped session
@@ -250,6 +438,8 @@ class ClipRecorder:
     def reset_on_mode_change(self, new_mode: str) -> None:
         """Cleanly scrap tentative clips or finalize confirmed clips when switching modes."""
         with self._lock:
+            self._last_safe_seen_ts = 0.0
+            self._safe_paused_active = False
             if self._state == "TENTATIVE":
                 self._scrap_active_locked(reason=f"Mode switched to {new_mode}")
             elif self._state == "CONFIRMED":
@@ -317,12 +507,16 @@ class ClipRecorder:
         hold_seconds = max(1.0, float(snap.get("hold_seconds", 10.0)))
         grace_seconds = max(0.2, float(snap.get("sentry_grace_seconds", 2.0)))
         max_clip_seconds = max(10.0, float(snap.get("max_clip_seconds", 60.0)))
+        pause_when_safe = bool(snap.get("sentry_pause_when_safe_present", True))
+        safe_grace_seconds = max(0.0, float(snap.get("sentry_safe_grace_seconds", 3.0)))
 
         with self._lock:
             if self._paused or not self._monitoring_enabled:
                 return
 
             if mode == "watchlist":
+                self._safe_paused_active = False
+                self._last_safe_seen_ts = 0.0
                 self._step_watchlist_locked(
                     now=now,
                     tracks=tracks,
@@ -336,6 +530,8 @@ class ClipRecorder:
                     hold_seconds=hold_seconds,
                     grace_seconds=grace_seconds,
                     max_clip_seconds=max_clip_seconds,
+                    pause_when_safe=pause_when_safe,
+                    safe_grace_seconds=safe_grace_seconds,
                 )
 
     def _step_watchlist_locked(
@@ -383,9 +579,38 @@ class ClipRecorder:
         hold_seconds: float,
         grace_seconds: float,
         max_clip_seconds: float,
+        pause_when_safe: bool,
+        safe_grace_seconds: float,
     ) -> None:
         unknown_tracks = [t for t in tracks if t.status == "UNKNOWN"]
         safe_tracks = [t for t in tracks if t.status == "SAFE"]
+
+        if pause_when_safe:
+            if safe_tracks:
+                self._last_safe_seen_ts = now
+            in_safe_pause = bool(safe_tracks) or (
+                self._last_safe_seen_ts > 0.0
+                and (now - self._last_safe_seen_ts) < safe_grace_seconds
+            )
+            if in_safe_pause:
+                if not self._safe_paused_active:
+                    self._safe_paused_active = True
+                    self._log("[Sentry] Recording PAUSED — confirmed SAFE person present.")
+                if self._state == "TENTATIVE":
+                    self._scrap_active_locked(reason="SAFE person present — Sentry paused")
+                elif self._state == "CONFIRMED":
+                    self._log(
+                        "[Sentry] SAFE person arrived — finalizing pre-arrival intruder clip and pausing Sentry."
+                    )
+                    self._finalize_active_locked(now=now, rollover=False)
+                return
+            elif self._safe_paused_active:
+                self._safe_paused_active = False
+                self._log("[Sentry] Safe grace window expired — Sentry recording RESUMED.")
+        elif self._safe_paused_active:
+            self._safe_paused_active = False
+            self._last_safe_seen_ts = 0.0
+            self._log("[Sentry] Pause-when-SAFE disabled — Sentry recording RESUMED.")
 
         if safe_tracks and self._state == "TENTATIVE":
             self._safe_seen_during_tentative = True
@@ -452,8 +677,10 @@ class ClipRecorder:
         self._last_trigger_ts = now
         self._grace_start_ts = now
         self._chunk_index = 1
+        self._audio.begin_clip(self._clip_start_ts)
 
     def _scrap_active_locked(self, reason: str) -> None:
+        self._audio.discard_clip()
         if self._state == "IDLE":
             return
         scrapped_count = len(self._clip_frames)
@@ -472,6 +699,7 @@ class ClipRecorder:
         best_conf = self._best_confidence
         started_at = self._clip_start_dt
         chunk_idx = self._chunk_index
+        audio_pcm, audio_sr = self._audio.finish_clip(rollover=rollover)
 
         if frames:
             duration = max(1.0, now - self._clip_start_ts)
@@ -485,6 +713,8 @@ class ClipRecorder:
                 chunk_index=chunk_idx,
                 is_test=False,
                 epoch=self._monitoring_epoch,
+                audio_pcm=audio_pcm,
+                audio_sample_rate=audio_sr,
             )
             self._encode_queue.put(job)
             self._log(
@@ -545,6 +775,20 @@ class ClipRecorder:
                     badge_text="PAUSED (FaceID Scan)",
                 )
 
+            if mode == "sentry" and self._safe_paused_active:
+                return RecorderStatus(
+                    state="SAFE_PAUSED",
+                    mode=mode,
+                    hold_remaining=0.0,
+                    grace_elapsed=0.0,
+                    grace_target=grace_seconds,
+                    clip_elapsed=0.0,
+                    chunk_index=1,
+                    preroll_frames=len(self._preroll),
+                    active_frames=0,
+                    badge_text="PAUSED | Safe Present",
+                )
+
             if self._state == "IDLE":
                 expected_preroll = max(1, int(round(preroll_seconds * target_fps)))
                 buffered = len(self._preroll)
@@ -603,6 +847,10 @@ class ClipRecorder:
             self._test_clip_in_progress = True
 
         def _capture_test() -> None:
+            record_audio = bool(self._config.get("record_audio", True))
+            if record_audio:
+                self._audio.sync_with_config()
+                self._audio.begin_test_clip()
             try:
                 snap = self._config.get_snapshot()
                 fps = max(12.0, min(15.0, float(snap.get("target_fps", 14.0))))
@@ -639,6 +887,10 @@ class ClipRecorder:
                     if sleep_time > 0:
                         time.sleep(sleep_time)
 
+                audio_pcm, audio_sr = (
+                    self._audio.finish_test_clip() if record_audio else (b"", 44100)
+                )
+
                 if len(captured) < 2:
                     self._log("Test Video Alert failed: Not enough webcam frames captured.")
                     return
@@ -654,9 +906,13 @@ class ClipRecorder:
                         started_at=started_dt,
                         chunk_index=1,
                         is_test=True,
+                        audio_pcm=audio_pcm,
+                        audio_sample_rate=audio_sr,
                     )
                 )
             finally:
+                if record_audio:
+                    self._audio.finish_test_clip()
                 with self._lock:
                     self._test_clip_in_progress = False
 
@@ -705,47 +961,71 @@ class ClipRecorder:
         ts_label = job.started_at.strftime("%Y%m%d_%H%M%S")
         tag = "test" if job.is_test else job.mode
         out_path = self._recordings_dir / f"sentra_{tag}_{ts_label}_c{job.chunk_index}.mp4"
+        temp_wav: Optional[Path] = None
+        compressed_path = out_path.with_suffix(".crf34.mp4")
 
         snap = self._config.get_snapshot()
         out_fps = int(round(max(12.0, min(15.0, float(snap.get("target_fps", 14.0))))))
+        has_audio = bool(job.audio_pcm)
 
-        ok = self._encode_frames_ffmpeg(
-            ffmpeg_exe=ffmpeg_exe,
-            frames=job.frames,
-            out_path=out_path,
-            out_fps=out_fps,
-            crf=28,
-        )
-        if not ok or not out_path.exists():
-            self._log(f"FFmpeg failed to create {out_path.name}.")
-            return
+        try:
+            if has_audio:
+                temp_wav = out_path.with_suffix(".tmp.wav")
+                try:
+                    with wave.open(str(temp_wav), "wb") as wf:
+                        wf.setnchannels(1)
+                        wf.setsampwidth(2)
+                        wf.setframerate(max(8000, int(job.audio_sample_rate)))
+                        wf.writeframes(job.audio_pcm)
+                except Exception as exc:
+                    self._log(f"Audio WAV temp write warning ({exc}) — encoding video-only.")
+                    temp_wav.unlink(missing_ok=True)
+                    temp_wav = None
+                    has_audio = False
 
-        if not job.is_test and not self._is_epoch_current(job.epoch):
-            out_path.unlink(missing_ok=True)
-            self._log(f"Deleted {out_path.name} because monitoring was stopped.")
-            return
-
-        size_bytes = out_path.stat().st_size
-        size_mb = size_bytes / (1024 * 1024)
-        self._log(f"FFmpeg encoded {out_path.name} (CRF 28): {size_mb:.2f} MB.")
-
-        # Enforce < 15.5 MB (Meta hard cap is 16 MB) with automatic CRF 34 fallback
-        if size_bytes > META_MAX_VIDEO_BYTES:
-            self._log(
-                f"{out_path.name} is {size_mb:.2f} MB (> 15.5 MB cap) — "
-                "re-encoding automatically at CRF 34..."
+            ok = self._encode_frames_ffmpeg(
+                ffmpeg_exe=ffmpeg_exe,
+                frames=job.frames,
+                out_path=out_path,
+                out_fps=out_fps,
+                crf=28,
+                wav_path=temp_wav,
             )
-            compressed_path = out_path.with_suffix(".crf34.mp4")
-            re_ok = self._reencode_crf34(ffmpeg_exe, out_path, compressed_path)
-            if re_ok and compressed_path.exists():
-                os.replace(compressed_path, out_path)
-                size_bytes = out_path.stat().st_size
-                size_mb = size_bytes / (1024 * 1024)
-                self._log(f"Re-encoded {out_path.name} (CRF 34): {size_mb:.2f} MB.")
-            else:
-                if compressed_path.exists():
-                    compressed_path.unlink(missing_ok=True)
-                self._log(f"Warning: CRF 34 re-encode failed for {out_path.name}.")
+            if not ok or not out_path.exists():
+                self._log(f"FFmpeg failed to create {out_path.name}.")
+                return
+
+            if not job.is_test and not self._is_epoch_current(job.epoch):
+                out_path.unlink(missing_ok=True)
+                self._log(f"Deleted {out_path.name} because monitoring was stopped.")
+                return
+
+            size_bytes = out_path.stat().st_size
+            size_mb = size_bytes / (1024 * 1024)
+            audio_tag = "+AAC" if has_audio else "video-only"
+            self._log(f"FFmpeg encoded {out_path.name} (CRF 28, {audio_tag}): {size_mb:.2f} MB.")
+
+            # Enforce < 15.5 MB (Meta hard cap is 16 MB) with automatic CRF 34 fallback
+            if size_bytes > META_MAX_VIDEO_BYTES:
+                self._log(
+                    f"{out_path.name} is {size_mb:.2f} MB (> 15.5 MB cap) — "
+                    "re-encoding automatically at CRF 34..."
+                )
+                re_ok = self._reencode_crf34(
+                    ffmpeg_exe, out_path, compressed_path, has_audio=has_audio
+                )
+                if re_ok and compressed_path.exists():
+                    os.replace(compressed_path, out_path)
+                    size_bytes = out_path.stat().st_size
+                    size_mb = size_bytes / (1024 * 1024)
+                    self._log(f"Re-encoded {out_path.name} (CRF 34, {audio_tag}): {size_mb:.2f} MB.")
+                else:
+                    self._log(f"Warning: CRF 34 re-encode failed for {out_path.name}.")
+        finally:
+            if temp_wav is not None and temp_wav.exists():
+                temp_wav.unlink(missing_ok=True)
+            if compressed_path.exists():
+                compressed_path.unlink(missing_ok=True)
 
         # Build caption and dispatch to Meta Cloud API v25.0
         if job.is_test:
@@ -787,6 +1067,7 @@ class ClipRecorder:
         out_path: Path,
         out_fps: int,
         crf: int,
+        wav_path: Optional[Path] = None,
     ) -> bool:
         first = frames[0]
         w, h = first.width, first.height
@@ -810,21 +1091,42 @@ class ClipRecorder:
             f"{in_fps:.3f}",
             "-i",
             "-",
-            "-vf",
-            f"scale='min(640,iw)':-2,fps={out_fps}",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-crf",
-            str(crf),
-            "-pix_fmt",
-            "yuv420p",
-            "-movflags",
-            "+faststart",
-            "-an",
-            str(out_path),
         ]
+        if wav_path is not None:
+            cmd.extend(["-i", str(wav_path)])
+
+        cmd.extend(
+            [
+                "-vf",
+                f"scale='min(640,iw)':-2,fps={out_fps}",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                str(crf),
+                "-pix_fmt",
+                "yuv420p",
+            ]
+        )
+        if wav_path is not None:
+            cmd.extend(
+                [
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "64k",
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "44100",
+                    "-shortest",
+                ]
+            )
+        else:
+            cmd.append("-an")
+
+        cmd.extend(["-movflags", "+faststart", str(out_path)])
 
         creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         proc = subprocess.Popen(
@@ -858,7 +1160,13 @@ class ClipRecorder:
             return False
         return True
 
-    def _reencode_crf34(self, ffmpeg_exe: str, src_path: Path, dst_path: Path) -> bool:
+    def _reencode_crf34(
+        self,
+        ffmpeg_exe: str,
+        src_path: Path,
+        dst_path: Path,
+        has_audio: bool = False,
+    ) -> bool:
         cmd = [
             ffmpeg_exe,
             "-y",
@@ -874,11 +1182,11 @@ class ClipRecorder:
             "34",
             "-pix_fmt",
             "yuv420p",
-            "-movflags",
-            "+faststart",
-            "-an",
-            str(dst_path),
+            "-c:a" if has_audio else "-an",
         ]
+        if has_audio:
+            cmd.append("copy")
+        cmd.extend(["-movflags", "+faststart", str(dst_path)])
         creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         res = subprocess.run(
             cmd,

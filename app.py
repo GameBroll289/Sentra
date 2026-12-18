@@ -15,10 +15,11 @@ import sys
 import threading
 import time
 import tkinter as tk
+from collections import deque
 from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import cv2
 import numpy as np
@@ -44,7 +45,7 @@ from config import (
 from database import FaceDatabase
 from notifier import WhatsAppNotifier
 from recorder import ClipRecorder
-from tracker import CapturedAngle, TwoStageTracker
+from tracker import ANGLE_SPECS, CapturedAngle, TwoStageTracker
 
 # Dark modern palette
 BG_ROOT = "#0f141c"
@@ -65,9 +66,16 @@ PHONE_VALIDATE_RE = re.compile(r"^\+\d{7,15}$")
 
 
 class EnrollPersonDialog(tk.Toplevel):
-    """Modal dark-themed dialog prompting for Person Name and Optional Custom Message."""
+    """Modal dark-themed dialog to select an existing person or enter a new name + custom message."""
 
-    def __init__(self, parent: tk.Tk, title: str, default_msg_hint: str) -> None:
+    def __init__(
+        self,
+        parent: tk.Tk,
+        title: str,
+        default_msg_hint: str,
+        existing_names: Optional[list[str]] = None,
+        existing_custom_messages: Optional[dict[str, str]] = None,
+    ) -> None:
         super().__init__(parent)
         self.title(title)
         self.configure(bg=BG_PANEL)
@@ -75,38 +83,49 @@ class EnrollPersonDialog(tk.Toplevel):
         self.transient(parent)
         self.grab_set()
 
-        self.result: Optional[tuple[str, str]] = None
+        self.result: Optional[tuple[str, Optional[str]]] = None
+        self._existing_names = sorted(existing_names or [])
+        self._existing_set = set(self._existing_names)
+        self._existing_msgs = dict(existing_custom_messages or {})
+        self._initial_custom_msg: str = ""
 
         container = tk.Frame(self, bg=BG_PANEL, padx=18, pady=16)
         container.pack(fill="both", expand=True)
 
         tk.Label(
             container,
-            text="Person Name (used for known_faces/<Name>):",
+            text="Person Name (select existing to append, or type a new name):",
             bg=BG_PANEL,
             fg=FG_TEXT,
             font=("Segoe UI", 10, "bold"),
         ).pack(anchor="w")
 
         self.name_var = tk.StringVar()
-        self.name_entry = tk.Entry(
+        self.name_combo = ttk.Combobox(
             container,
             textvariable=self.name_var,
-            width=44,
-            bg=BG_INPUT,
-            fg=FG_TEXT,
-            insertbackground=FG_TEXT,
-            relief="flat",
-            highlightthickness=1,
-            highlightbackground=BORDER_COLOR,
-            highlightcolor=ACCENT_BLUE,
+            values=self._existing_names,
+            width=42,
             font=("Segoe UI", 10),
         )
-        self.name_entry.pack(fill="x", pady=(6, 12), ipady=5)
+        self.name_combo.pack(fill="x", pady=(6, 4), ipady=3)
+        self.name_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_name_changed())
+        self.name_combo.bind("<KeyRelease>", lambda _e: self._on_name_changed())
+
+        self.append_hint_var = tk.StringVar(
+            value="Type a new name or pick an existing profile to append additional photos."
+        )
+        tk.Label(
+            container,
+            textvariable=self.append_hint_var,
+            bg=BG_PANEL,
+            fg=ACCENT_BLUE,
+            font=("Segoe UI", 8),
+        ).pack(anchor="w", pady=(0, 10))
 
         tk.Label(
             container,
-            text="Optional Custom Alert Message (leave blank for global default):",
+            text="Optional Custom Alert Message (leave blank to preserve/use default):",
             bg=BG_PANEL,
             fg=FG_TEXT,
             font=("Segoe UI", 10, "bold"),
@@ -183,7 +202,25 @@ class EnrollPersonDialog(tk.Toplevel):
         px = parent.winfo_rootx() + (parent.winfo_width() - self.winfo_width()) // 2
         py = parent.winfo_rooty() + (parent.winfo_height() - self.winfo_height()) // 2
         self.geometry(f"+{max(0, px)}+{max(0, py)}")
-        self.name_entry.focus_set()
+        self.name_combo.focus_set()
+
+    def _on_name_changed(self) -> None:
+        sanitized = sanitize_person_name(self.name_var.get())
+        if sanitized in self._existing_set:
+            existing_msg = self._existing_msgs.get(sanitized, "")
+            self._initial_custom_msg = existing_msg
+            if existing_msg and not self.msg_var.get().strip():
+                self.msg_var.set(existing_msg)
+            self.append_hint_var.set(
+                f"Existing profile '{sanitized}' selected — new shots will be appended without overwriting."
+            )
+        else:
+            self._initial_custom_msg = ""
+            self.append_hint_var.set(
+                "New profile — will create known_faces/<Name>/."
+                if sanitized
+                else "Type a new name or pick an existing profile to append additional photos."
+            )
 
     def _on_confirm(self) -> None:
         sanitized = sanitize_person_name(self.name_var.get())
@@ -194,7 +231,13 @@ class EnrollPersonDialog(tk.Toplevel):
                 parent=self,
             )
             return
-        self.result = (sanitized, self.msg_var.get().strip())
+        typed_msg = self.msg_var.get().strip()
+        if sanitized in self._existing_set and typed_msg == self._initial_custom_msg:
+            # Preserve existing custom message untouched when appending
+            custom_out: Optional[str] = None
+        else:
+            custom_out = typed_msg if typed_msg else None
+        self.result = (sanitized, custom_out)
         self.destroy()
 
     def _on_cancel(self) -> None:
@@ -203,105 +246,78 @@ class EnrollPersonDialog(tk.Toplevel):
 
 
 class FaceReviewDialog(tk.Toplevel):
-    """Pre-save review popup showing Front, Left, and Right best-shot thumbnails & sharpness."""
+    """Scrollable multi-shot pre-save review dialog with Extend 180°, Add Pass, Retake, and Delete."""
 
     def __init__(
         self,
         parent: tk.Tk,
         person_name: str,
-        captured: dict[str, CapturedAngle],
+        shots: list[CapturedAngle],
         min_sharpness: float,
+        on_delete_shot: Optional[Callable[[int], None]] = None,
     ) -> None:
         super().__init__(parent)
         self.title(f"Review FaceID Captures — {person_name}")
         self.configure(bg=BG_PANEL)
-        self.resizable(False, False)
+        self.resizable(True, True)
         self.transient(parent)
         self.grab_set()
 
-        self.action: tuple[str, Optional[str]] = ("cancel", None)
+        self.action: tuple[str, Optional[int]] = ("cancel", None)
+        self._shots: list[CapturedAngle] = list(shots)
+        self._min_sharpness = min_sharpness
+        self._on_delete_shot = on_delete_shot
         self._thumb_refs: list[ImageTk.PhotoImage] = []
 
         root_box = tk.Frame(self, bg=BG_PANEL, padx=18, pady=16)
         root_box.pack(fill="both", expand=True)
 
+        self.header_var = tk.StringVar()
         tk.Label(
             root_box,
-            text=f"Review Captured Angles for '{person_name}'",
+            textvariable=self.header_var,
             bg=BG_PANEL,
             fg=FG_TEXT,
             font=("Segoe UI", 13, "bold"),
         ).pack(anchor="w")
         tk.Label(
             root_box,
-            text=f"Inspect sharpness (min threshold: {min_sharpness:.0f}) before saving to known_faces/{person_name}/.",
+            text=(
+                f"Inspect sharpness (min: {min_sharpness:.0f}). "
+                f"Shots append safely to known_faces/{person_name}/ without overwriting."
+            ),
             bg=BG_PANEL,
             fg=FG_MUTED,
             font=("Segoe UI", 9),
-        ).pack(anchor="w", pady=(2, 14))
+        ).pack(anchor="w", pady=(2, 12))
 
-        cards_row = tk.Frame(root_box, bg=BG_PANEL)
-        cards_row.pack(fill="x")
+        # Scrollable grid container for arbitrary number of shots
+        grid_wrap = tk.Frame(root_box, bg=BG_INPUT, highlightthickness=1, highlightbackground=BORDER_COLOR)
+        grid_wrap.pack(fill="both", expand=True)
 
-        for col_idx, (angle_key, title_txt) in enumerate(
-            [("front", "Front"), ("left", "Left"), ("right", "Right")]
-        ):
-            cap = captured[angle_key]
-            card = tk.Frame(
-                cards_row,
-                bg=BG_CARD,
-                padx=10,
-                pady=10,
-                highlightthickness=1,
-                highlightbackground=BORDER_COLOR,
-            )
-            card.grid(row=0, column=col_idx, padx=(0 if col_idx == 0 else 10, 0))
+        self._canvas = tk.Canvas(
+            grid_wrap,
+            bg=BG_PANEL,
+            highlightthickness=0,
+            borderwidth=0,
+            width=790,
+            height=380,
+        )
+        v_scroll = ttk.Scrollbar(grid_wrap, orient="vertical", command=self._canvas.yview)
+        self._canvas.configure(yscrollcommand=v_scroll.set)
+        self._canvas.pack(side="left", fill="both", expand=True)
+        v_scroll.pack(side="right", fill="y")
 
-            tk.Label(
-                card,
-                text=title_txt,
-                bg=BG_CARD,
-                fg=FG_TEXT,
-                font=("Segoe UI", 11, "bold"),
-            ).pack(pady=(0, 6))
+        self._cards_frame = tk.Frame(self._canvas, bg=BG_PANEL, padx=8, pady=8)
+        self._canvas.create_window((0, 0), window=self._cards_frame, anchor="nw")
+        self._cards_frame.bind(
+            "<Configure>",
+            lambda _e: self._canvas.configure(scrollregion=self._canvas.bbox("all")),
+        )
 
-            thumb = self._make_thumbnail(cap.frame_bgr, 240, 180)
-            self._thumb_refs.append(thumb)
-            tk.Label(card, image=thumb, bg="#070a0f").pack()
-
-            tk.Label(
-                card,
-                text=f"Sharpness: {cap.sharpness:.1f} / {min_sharpness:.0f}",
-                bg=BG_CARD,
-                fg=COLOR_GREEN,
-                font=("Consolas", 9, "bold"),
-            ).pack(pady=(8, 2))
-
-            tk.Label(
-                card,
-                text=f"Yaw: {cap.yaw:+.1f}d  |  Det: {cap.det_score:.2f}",
-                bg=BG_CARD,
-                fg=FG_MUTED,
-                font=("Consolas", 8),
-            ).pack(pady=(0, 8))
-
-            tk.Button(
-                card,
-                text=f"Retake {title_txt}",
-                command=lambda k=angle_key: self._finish("retake", k),
-                bg=BG_PANEL,
-                fg=FG_TEXT,
-                activebackground=BORDER_COLOR,
-                activeforeground=FG_TEXT,
-                relief="flat",
-                padx=12,
-                pady=5,
-                font=("Segoe UI", 9),
-                cursor="hand2",
-            ).pack(fill="x")
-
+        # Action bar
         btn_row = tk.Frame(root_box, bg=BG_PANEL)
-        btn_row.pack(fill="x", pady=(16, 0))
+        btn_row.pack(fill="x", pady=(14, 0))
 
         tk.Button(
             btn_row,
@@ -312,7 +328,7 @@ class FaceReviewDialog(tk.Toplevel):
             activebackground=BORDER_COLOR,
             activeforeground=COLOR_RED,
             relief="flat",
-            padx=14,
+            padx=12,
             pady=7,
             font=("Segoe UI", 9, "bold"),
             cursor="hand2",
@@ -327,13 +343,43 @@ class FaceReviewDialog(tk.Toplevel):
             activebackground=BORDER_COLOR,
             activeforeground=FG_TEXT,
             relief="flat",
-            padx=14,
+            padx=12,
             pady=7,
             font=("Segoe UI", 9),
             cursor="hand2",
         ).pack(side="left", padx=(8, 0))
 
         tk.Button(
+            btn_row,
+            text="Add Another Pass (Glasses / Lighting)",
+            command=lambda: self._finish("add_pass", None),
+            bg=BG_CARD,
+            fg="#93c5fd",
+            activebackground=BORDER_COLOR,
+            activeforeground="#ffffff",
+            relief="flat",
+            padx=12,
+            pady=7,
+            font=("Segoe UI", 9, "bold"),
+            cursor="hand2",
+        ).pack(side="left", padx=(8, 0))
+
+        tk.Button(
+            btn_row,
+            text="Continue Extended 180° Scan",
+            command=lambda: self._finish("extended", None),
+            bg=ACCENT_BLUE,
+            fg="#ffffff",
+            activebackground=ACCENT_BLUE_HOVER,
+            activeforeground="#ffffff",
+            relief="flat",
+            padx=12,
+            pady=7,
+            font=("Segoe UI", 9, "bold"),
+            cursor="hand2",
+        ).pack(side="left", padx=(8, 0))
+
+        self.save_btn = tk.Button(
             btn_row,
             text="Save Profile",
             command=lambda: self._finish("save", None),
@@ -342,11 +388,15 @@ class FaceReviewDialog(tk.Toplevel):
             activebackground="#16a34a",
             activeforeground="#ffffff",
             relief="flat",
-            padx=18,
+            padx=16,
             pady=7,
             font=("Segoe UI", 10, "bold"),
             cursor="hand2",
-        ).pack(side="right")
+        )
+        self.save_btn.pack(side="right")
+
+        self._person_name = person_name
+        self._render_cards()
 
         self.protocol("WM_DELETE_WINDOW", lambda: self._finish("cancel", None))
         self.bind("<Escape>", lambda _e: self._finish("cancel", None))
@@ -355,6 +405,101 @@ class FaceReviewDialog(tk.Toplevel):
         px = parent.winfo_rootx() + (parent.winfo_width() - self.winfo_width()) // 2
         py = parent.winfo_rooty() + (parent.winfo_height() - self.winfo_height()) // 2
         self.geometry(f"+{max(0, px)}+{max(0, py)}")
+
+    def _render_cards(self) -> None:
+        for child in self._cards_frame.winfo_children():
+            child.destroy()
+        self._thumb_refs.clear()
+
+        count = len(self._shots)
+        self.header_var.set(f"Review Captured Shots for '{self._person_name}' ({count} shot{'s' if count != 1 else ''})")
+        self.save_btn.configure(
+            text=f"Save Profile ({count})",
+            state="normal" if count > 0 else "disabled",
+        )
+
+        cols = 3
+        for idx, cap in enumerate(self._shots):
+            row_i = idx // cols
+            col_i = idx % cols
+            angle_title = ANGLE_SPECS.get(cap.angle, (cap.angle.title(), ""))[0]
+
+            card = tk.Frame(
+                self._cards_frame,
+                bg=BG_CARD,
+                padx=10,
+                pady=10,
+                highlightthickness=1,
+                highlightbackground=BORDER_COLOR,
+            )
+            card.grid(row=row_i, column=col_i, padx=6, pady=6, sticky="n")
+
+            tk.Label(
+                card,
+                text=f"#{idx + 1} {angle_title}",
+                bg=BG_CARD,
+                fg=FG_TEXT,
+                font=("Segoe UI", 10, "bold"),
+            ).pack(pady=(0, 6))
+
+            thumb = self._make_thumbnail(cap.frame_bgr, 220, 160)
+            self._thumb_refs.append(thumb)
+            tk.Label(card, image=thumb, bg="#070a0f").pack()
+
+            tk.Label(
+                card,
+                text=f"Sharpness: {cap.sharpness:.1f} / {self._min_sharpness:.0f}",
+                bg=BG_CARD,
+                fg=COLOR_GREEN,
+                font=("Consolas", 9, "bold"),
+            ).pack(pady=(8, 2))
+
+            tk.Label(
+                card,
+                text=f"Yaw: {cap.yaw:+.1f}d  Pitch: {cap.pitch:+.1f}d",
+                bg=BG_CARD,
+                fg=FG_MUTED,
+                font=("Consolas", 8),
+            ).pack(pady=(0, 8))
+
+            card_btns = tk.Frame(card, bg=BG_CARD)
+            card_btns.pack(fill="x")
+
+            tk.Button(
+                card_btns,
+                text="Retake",
+                command=lambda sid=cap.shot_id: self._finish("retake_shot", sid),
+                bg=BG_PANEL,
+                fg=FG_TEXT,
+                activebackground=BORDER_COLOR,
+                activeforeground=FG_TEXT,
+                relief="flat",
+                padx=10,
+                pady=4,
+                font=("Segoe UI", 8, "bold"),
+                cursor="hand2",
+            ).pack(side="left", fill="x", expand=True, padx=(0, 4))
+
+            tk.Button(
+                card_btns,
+                text="Delete",
+                command=lambda sid=cap.shot_id: self._delete_one(sid),
+                bg=BG_PANEL,
+                fg=COLOR_RED,
+                activebackground=BORDER_COLOR,
+                activeforeground=COLOR_RED,
+                relief="flat",
+                padx=10,
+                pady=4,
+                font=("Segoe UI", 8),
+                cursor="hand2",
+            ).pack(side="right", fill="x", expand=True, padx=(4, 0))
+
+    def _delete_one(self, shot_id: int) -> None:
+        self._shots = [s for s in self._shots if s.shot_id != shot_id]
+        if self._on_delete_shot:
+            self._on_delete_shot(shot_id)
+        self._render_cards()
 
     def _make_thumbnail(self, frame_bgr: np.ndarray, max_w: int, max_h: int) -> ImageTk.PhotoImage:
         fh, fw = frame_bgr.shape[:2]
@@ -365,8 +510,8 @@ class FaceReviewDialog(tk.Toplevel):
         rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
         return ImageTk.PhotoImage(image=Image.fromarray(rgb))
 
-    def _finish(self, action: str, angle: Optional[str]) -> None:
-        self.action = (action, angle)
+    def _finish(self, action: str, shot_id: Optional[int]) -> None:
+        self.action = (action, shot_id)
         self.destroy()
 
 
@@ -398,6 +543,9 @@ class SentraApp:
         self._camera_ready: bool = False
         self._photo_image: Optional[ImageTk.PhotoImage] = None
         self._active_review_dialog: Optional[FaceReviewDialog] = None
+        self._console_visible: bool = bool(self.config.get("show_console", False))
+        self._log_buffer: deque[str] = deque(maxlen=300)
+        self._latest_log_line: str = "Ready."
 
         # Core backend services
         self.database = FaceDatabase(
@@ -589,6 +737,22 @@ class SentraApp:
         )
         self.mode_badge_lbl.pack(side="right")
 
+        self.console_toggle_btn = tk.Button(
+            badges_wrap,
+            text="Hide Console" if self._console_visible else "Show Console",
+            command=self._on_toggle_console,
+            bg=BG_CARD,
+            fg=FG_TEXT,
+            activebackground=BORDER_COLOR,
+            activeforeground=FG_TEXT,
+            relief="flat",
+            padx=10,
+            pady=3,
+            font=("Segoe UI", 9, "bold"),
+            cursor="hand2",
+        )
+        self.console_toggle_btn.pack(side="right", padx=(0, 8))
+
         # --- Main Notebook Tabs ---
         self.notebook = ttk.Notebook(self.root)
         self.notebook.pack(fill="both", expand=True, padx=12, pady=(8, 12))
@@ -737,42 +901,76 @@ class SentraApp:
         )
         self.open_faces_btn.pack(side="left")
 
-        # Main split: Video feed (top/expand) + Live Event Log (bottom)
-        split = tk.PanedWindow(
-            self.tab_monitor,
-            orient="vertical",
-            bg=BG_ROOT,
-            sashwidth=6,
-            sashrelief="flat",
-        )
-        split.pack(fill="both", expand=True)
+        # Main monitor container (video expands cleanly when console is collapsed)
+        self.monitor_body = tk.Frame(self.tab_monitor, bg=BG_ROOT)
+        self.monitor_body.pack(fill="both", expand=True)
 
-        video_card = tk.Frame(split, bg="#070a0f", highlightthickness=1, highlightbackground=BORDER_COLOR)
+        self.video_card = tk.Frame(
+            self.monitor_body,
+            bg="#070a0f",
+            highlightthickness=1,
+            highlightbackground=BORDER_COLOR,
+        )
         self.video_label = tk.Label(
-            video_card,
+            self.video_card,
             text="Initializing Webcam (index 0) & CPU AI Models (YOLO11n + InsightFace buffalo_l)...",
             bg="#070a0f",
             fg=FG_MUTED,
             font=("Segoe UI", 11),
         )
         self.video_label.pack(fill="both", expand=True)
-        split.add(video_card, minsize=380, stretch="always")
+        self.video_card.pack(fill="both", expand=True)
 
-        log_card = tk.Frame(split, bg=BG_PANEL, padx=10, pady=8)
+        # Slim 1-line status bar shown when console is collapsed
+        self.status_bar_frame = tk.Frame(
+            self.monitor_body,
+            bg=BG_PANEL,
+            height=28,
+            padx=10,
+            pady=4,
+            highlightthickness=1,
+            highlightbackground=BORDER_COLOR,
+        )
+        self.status_bar_frame.pack_propagate(False)
+
+        self.status_bar_state_var = tk.StringVar(value="WATCHLIST | IDLE")
         tk.Label(
-            log_card,
+            self.status_bar_frame,
+            textvariable=self.status_bar_state_var,
+            bg=BG_CARD,
+            fg=FG_TEXT,
+            font=("Consolas", 9, "bold"),
+            padx=8,
+            pady=1,
+        ).pack(side="left", padx=(0, 10))
+
+        self.status_bar_log_var = tk.StringVar(value="Ready.")
+        tk.Label(
+            self.status_bar_frame,
+            textvariable=self.status_bar_log_var,
+            bg=BG_PANEL,
+            fg="#cbd5e1",
+            font=("Consolas", 9),
+            anchor="w",
+        ).pack(side="left", fill="x", expand=True)
+
+        # Collapsible Event Log panel
+        self.log_card = tk.Frame(self.monitor_body, bg=BG_PANEL, padx=10, pady=8, height=185)
+        self.log_card.pack_propagate(False)
+        tk.Label(
+            self.log_card,
             text="Live System & Surveillance Event Log",
             bg=BG_PANEL,
             fg=FG_MUTED,
             font=("Segoe UI", 9, "bold"),
         ).pack(anchor="w", pady=(0, 4))
 
-        log_inner = tk.Frame(log_card, bg=BG_INPUT)
+        log_inner = tk.Frame(self.log_card, bg=BG_INPUT)
         log_inner.pack(fill="both", expand=True)
 
         self.log_text = tk.Text(
             log_inner,
-            height=9,
+            height=8,
             bg=BG_INPUT,
             fg="#cbd5e1",
             font=("Consolas", 9),
@@ -784,7 +982,8 @@ class SentraApp:
         self.log_text.configure(yscrollcommand=log_scroll.set)
         self.log_text.pack(side="left", fill="both", expand=True, padx=6, pady=4)
         log_scroll.pack(side="right", fill="y")
-        split.add(log_card, minsize=150, stretch="never")
+
+        self._apply_console_visibility(persist=False)
 
     def _build_recipients_tab(self) -> None:
         wrapper = tk.Frame(self.tab_recipients, bg=BG_PANEL, padx=18, pady=16)
@@ -1126,14 +1325,16 @@ class SentraApp:
             ("Min Person Box Area (% of frame, 0.5–15.0):", "min_box_area_pct_var", 10),
             ("Non-Detection Hold Timer (seconds):", "hold_var", 11),
             ("Sentry Grace Window (seconds):", "grace_var", 12),
-            ("Pre-Roll Buffer (seconds):", "preroll_var", 13),
-            ("Max Clip Length / Chunk (seconds):", "max_clip_var", 14),
-            ("Enroll Min Sharpness (0–100, 0=off):", "min_sharpness_var", 15),
+            ("Sentry Safe Pause Grace (seconds):", "safe_grace_var", 13),
+            ("Pre-Roll Buffer (seconds):", "preroll_var", 14),
+            ("Max Clip Length / Chunk (seconds):", "max_clip_var", 15),
+            ("Enroll Min Sharpness (0–100, 0=off):", "min_sharpness_var", 16),
         ]
         self.min_track_frames_var = tk.StringVar()
         self.min_box_area_pct_var = tk.StringVar()
         self.hold_var = tk.StringVar()
         self.grace_var = tk.StringVar()
+        self.safe_grace_var = tk.StringVar()
         self.preroll_var = tk.StringVar()
         self.max_clip_var = tk.StringVar()
         self.min_sharpness_var = tk.StringVar()
@@ -1160,6 +1361,33 @@ class SentraApp:
                 font=("Segoe UI", 10),
             ).grid(row=row_idx, column=1, sticky="w", padx=(14, 0), ipady=4)
 
+        # Sentry Safe-Pause & Audio Recording toggles
+        self.sentry_pause_safe_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            wrapper,
+            text="Pause Sentry recording & alerts while a SAFE person is present",
+            variable=self.sentry_pause_safe_var,
+            bg=BG_PANEL,
+            fg=FG_TEXT,
+            selectcolor=BG_INPUT,
+            activebackground=BG_PANEL,
+            activeforeground=FG_TEXT,
+            font=("Segoe UI", 10, "bold"),
+        ).grid(row=17, column=0, columnspan=3, sticky="w", pady=(8, 4))
+
+        self.record_audio_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            wrapper,
+            text="Record Microphone Audio in Video Alerts",
+            variable=self.record_audio_var,
+            bg=BG_PANEL,
+            fg=FG_TEXT,
+            selectcolor=BG_INPUT,
+            activebackground=BG_PANEL,
+            activeforeground=FG_TEXT,
+            font=("Segoe UI", 10, "bold"),
+        ).grid(row=18, column=0, columnspan=3, sticky="w", pady=(4, 8))
+
         tk.Button(
             wrapper,
             text="Save Settings",
@@ -1173,7 +1401,7 @@ class SentraApp:
             pady=8,
             font=("Segoe UI", 10, "bold"),
             cursor="hand2",
-        ).grid(row=16, column=1, sticky="w", padx=(14, 0), pady=(16, 8))
+        ).grid(row=19, column=1, sticky="w", padx=(14, 0), pady=(12, 8))
 
         wrapper.columnconfigure(1, weight=1)
 
@@ -1208,14 +1436,45 @@ class SentraApp:
     def _append_log_ui(self, line: str) -> None:
         if self._stop_event.is_set():
             return
-        self.log_text.configure(state="normal")
-        self.log_text.insert("end", line)
-        # Keep log bounded to last 600 lines
-        line_count = int(self.log_text.index("end-1c").split(".")[0])
-        if line_count > 600:
-            self.log_text.delete("1.0", f"{line_count - 600}.0")
-        self.log_text.see("end")
-        self.log_text.configure(state="disabled")
+        self._log_buffer.append(line)
+        self._latest_log_line = line.strip()
+        self.status_bar_log_var.set(self._latest_log_line)
+
+        if self._console_visible:
+            self.log_text.configure(state="normal")
+            self.log_text.insert("end", line)
+            line_count = int(self.log_text.index("end-1c").split(".")[0])
+            if line_count > 300:
+                self.log_text.delete("1.0", f"{line_count - 300}.0")
+            self.log_text.see("end")
+            self.log_text.configure(state="disabled")
+
+    def _on_toggle_console(self) -> None:
+        self._console_visible = not self._console_visible
+        self._apply_console_visibility(persist=True)
+
+    def _apply_console_visibility(self, persist: bool) -> None:
+        self.video_card.pack_forget()
+        self.status_bar_frame.pack_forget()
+        self.log_card.pack_forget()
+
+        if self._console_visible:
+            self.console_toggle_btn.configure(text="Hide Console")
+            self.log_text.configure(state="normal")
+            self.log_text.delete("1.0", "end")
+            if self._log_buffer:
+                self.log_text.insert("end", "".join(self._log_buffer))
+                self.log_text.see("end")
+            self.log_text.configure(state="disabled")
+            self.log_card.pack(side="bottom", fill="x")
+            self.video_card.pack(fill="both", expand=True)
+        else:
+            self.console_toggle_btn.configure(text="Show Console")
+            self.status_bar_frame.pack(side="bottom", fill="x")
+            self.video_card.pack(fill="both", expand=True)
+
+        if persist:
+            self.config.update(show_console=self._console_visible)
 
     def _on_database_synced(self, people_count: int, emb_count: int) -> None:
         try:
@@ -1352,6 +1611,8 @@ class SentraApp:
         self.rec_badge_var.set(rec_status.badge_text)
         if rec_status.state == "STOPPED":
             self.rec_badge_lbl.configure(bg="#7f1d1d", fg="#fecaca")
+        elif rec_status.state == "SAFE_PAUSED":
+            self.rec_badge_lbl.configure(bg="#0f766e", fg="#ffffff")
         elif rec_status.state == "CONFIRMED":
             self.rec_badge_lbl.configure(bg=COLOR_RED, fg="#ffffff")
         elif rec_status.state == "TENTATIVE":
@@ -1368,6 +1629,8 @@ class SentraApp:
         else:
             self.mode_badge_var.set("MODE: SENTRY")
             self.mode_badge_lbl.configure(bg=COLOR_ORANGE, fg="#111111")
+
+        self.status_bar_state_var.set(f"{mode.upper()} | {rec_status.badge_text}")
 
         # Update Snap Current Angle & Cancel Scan button visibility during enrollment
         if self.tracker.is_enrolling:
@@ -1505,10 +1768,14 @@ class SentraApp:
             return
 
         default_msg = str(self.config.get("default_alert_message", ""))
+        custom_msgs = dict(self.config.get("custom_messages", {}) or {})
+        existing_names = self.database.list_identities()
         dlg = EnrollPersonDialog(
             self.root,
             title="1-Go 3-Angle FaceID Enrollment",
             default_msg_hint=default_msg,
+            existing_names=existing_names,
+            existing_custom_messages=custom_msgs,
         )
         self.root.wait_window(dlg)
         if dlg.result is None:
@@ -1521,27 +1788,27 @@ class SentraApp:
             "(YOLO11n paused; sequential Front -> Left -> Right burst capture)."
         )
 
-        def _on_ready_for_review(captured_map: dict[str, CapturedAngle]) -> None:
+        def _on_ready_for_review(shots_list: list[CapturedAngle]) -> None:
             self.root.after(
                 0,
                 lambda: self._open_faceid_review_dialog(
                     person_name=person_name,
                     custom_msg=custom_msg,
-                    captured_map=captured_map,
+                    shots_list=shots_list,
                 ),
             )
 
         self.tracker.start_enrollment(
             person_name=person_name,
-            custom_message=custom_msg if custom_msg else None,
+            custom_message=custom_msg,
             on_ready_for_review=_on_ready_for_review,
         )
 
     def _open_faceid_review_dialog(
         self,
         person_name: str,
-        custom_msg: str,
-        captured_map: dict[str, CapturedAngle],
+        custom_msg: Optional[str],
+        shots_list: list[CapturedAngle],
     ) -> None:
         if self._stop_event.is_set() or not self.tracker.is_enrolling:
             return
@@ -1552,8 +1819,9 @@ class SentraApp:
         review_dlg = FaceReviewDialog(
             self.root,
             person_name=person_name,
-            captured=captured_map,
+            shots=shots_list,
             min_sharpness=min_sharp,
+            on_delete_shot=self.tracker.delete_enrollment_shot,
         )
         self._active_review_dialog = review_dlg
         self.root.wait_window(review_dlg)
@@ -1562,16 +1830,25 @@ class SentraApp:
         if self._stop_event.is_set():
             return
 
-        action, target_angle = review_dlg.action
+        action, target_shot_id = review_dlg.action
         if action == "save":
-            self.log_async(f"Saving FaceID profile for '{person_name}'...")
+            # Read remaining shots after any in-dialog deletions
+            kept_shots = list(review_dlg._shots)
+            if not kept_shots:
+                self.tracker.cancel_enrollment()
+                self.tracker.reset_tracks()
+                self.recorder.set_paused(False)
+                self.log_async(f"FaceID save skipped for '{person_name}' — no shots kept.")
+                return
+
+            self.log_async(f"Saving {len(kept_shots)} FaceID shot(s) for '{person_name}'...")
 
             def _save_worker() -> None:
-                frames_only = {k: v.frame_bgr for k, v in captured_map.items()}
+                shot_pairs = [(s.angle, s.frame_bgr) for s in kept_shots]
                 ok, msg = self.database.save_enrolled_angles(
                     person_name,
-                    frames_only,
-                    custom_msg if custom_msg else None,
+                    shot_pairs,
+                    custom_msg,
                 )
 
                 def _done_ui() -> None:
@@ -1593,12 +1870,24 @@ class SentraApp:
                 name="Sentra-SaveProfile",
                 daemon=True,
             ).start()
-        elif action == "retake" and target_angle in ("front", "left", "right"):
-            self.tracker.retake_enrollment_angle(target_angle)
-            self.log_async(f"Retaking '{target_angle}' angle for '{person_name}'...")
+        elif action == "extended":
+            self.tracker.start_extended_enrollment_scan()
+            self.log_async(
+                f"Continuing Extended 180d Scan for '{person_name}' "
+                "(Slight Up -> Slight Down -> Far Left -> Far Right)."
+            )
+        elif action == "add_pass":
+            self.tracker.start_additional_enrollment_pass()
+            self.log_async(
+                f"Adding extra FaceID pass for '{person_name}' "
+                "(capture glasses on/off or alternate lighting)."
+            )
+        elif action == "retake_shot" and target_shot_id is not None:
+            self.tracker.retake_enrollment_shot(target_shot_id)
+            self.log_async(f"Retaking shot #{target_shot_id} for '{person_name}'...")
         elif action == "retake_all":
             self.tracker.retake_all_enrollment()
-            self.log_async(f"Restarting full 3-angle FaceID scan for '{person_name}'...")
+            self.log_async(f"Restarting full FaceID scan for '{person_name}'...")
         else:
             self.tracker.cancel_enrollment()
             self.tracker.reset_tracks()
@@ -1625,34 +1914,38 @@ class SentraApp:
 
     def _on_enroll_from_file(self) -> None:
         default_msg = str(self.config.get("default_alert_message", ""))
+        custom_msgs = dict(self.config.get("custom_messages", {}) or {})
+        existing_names = self.database.list_identities()
         dlg = EnrollPersonDialog(
             self.root,
-            title="Enroll from Image File",
+            title="Enroll from Image File(s)",
             default_msg_hint=default_msg,
+            existing_names=existing_names,
+            existing_custom_messages=custom_msgs,
         )
         self.root.wait_window(dlg)
         if dlg.result is None:
             return
 
         person_name, custom_msg = dlg.result
-        img_path = filedialog.askopenfilename(
+        img_paths = filedialog.askopenfilenames(
             parent=self.root,
-            title=f"Select Face Image for {person_name}",
+            title=f"Select Face Image(s) for {person_name}",
             filetypes=[
                 ("Image Files", "*.jpg *.jpeg *.png *.bmp *.webp"),
                 ("All Files", "*.*"),
             ],
         )
-        if not img_path:
+        if not img_paths:
             return
 
-        self.log_async(f"Enrolling '{person_name}' from file {Path(img_path).name}...")
+        self.log_async(f"Enrolling '{person_name}' from {len(img_paths)} selected file(s)...")
 
         def _worker() -> None:
-            ok, msg = self.database.enroll_from_image_file(
+            ok, msg, _saved, _skipped = self.database.enroll_from_image_files(
                 raw_name=person_name,
-                image_path=img_path,
-                custom_message=custom_msg if custom_msg else None,
+                image_paths=list(img_paths),
+                custom_message=custom_msg,
             )
 
             def _done_ui() -> None:
@@ -1781,9 +2074,12 @@ class SentraApp:
         self.min_box_area_pct_var.set(f"{area_pct:.1f}")
         self.hold_var.set(str(snap.get("hold_seconds", 10.0)))
         self.grace_var.set(str(snap.get("sentry_grace_seconds", 2.0)))
+        self.safe_grace_var.set(str(snap.get("sentry_safe_grace_seconds", 3.0)))
         self.preroll_var.set(str(snap.get("preroll_seconds", 3.0)))
         self.max_clip_var.set(str(snap.get("max_clip_seconds", 60.0)))
         self.min_sharpness_var.set(str(snap.get("enroll_min_sharpness", ENROLL_MIN_SHARPNESS)))
+        self.sentry_pause_safe_var.set(bool(snap.get("sentry_pause_when_safe_present", True)))
+        self.record_audio_var.set(bool(snap.get("record_audio", True)))
 
     def _on_save_settings(self) -> None:
         try:
@@ -1797,6 +2093,7 @@ class SentraApp:
             min_box_area_pct = max(0.5, min(15.0, float(self.min_box_area_pct_var.get())))
             hold_secs = max(1.0, float(self.hold_var.get()))
             grace_secs = max(0.2, float(self.grace_var.get()))
+            safe_grace_secs = max(0.0, float(self.safe_grace_var.get()))
             preroll_secs = max(0.0, float(self.preroll_var.get()))
             max_clip_secs = max(10.0, float(self.max_clip_var.get()))
             min_sharpness = max(0.0, min(100.0, float(self.min_sharpness_var.get())))
@@ -1817,6 +2114,9 @@ class SentraApp:
             )
             return
 
+        pause_safe = bool(self.sentry_pause_safe_var.get())
+        record_audio = bool(self.record_audio_var.get())
+
         self.config.update(
             default_alert_message=default_msg,
             meta_access_token=self.meta_token_var.get().strip(),
@@ -1829,20 +2129,26 @@ class SentraApp:
             min_person_box_area_ratio=round(min_box_area_pct / 100.0, 4),
             hold_seconds=hold_secs,
             sentry_grace_seconds=grace_secs,
+            sentry_pause_when_safe_present=pause_safe,
+            sentry_safe_grace_seconds=safe_grace_secs,
             preroll_seconds=preroll_secs,
             max_clip_seconds=max_clip_secs,
             enroll_min_sharpness=min_sharpness,
+            record_audio=record_audio,
         )
+        self.recorder.sync_audio_stream()
         self.threshold_readout_var.set(f"{threshold:.2f}")
         self.watchlist_conf_readout_var.set(f"{watchlist_conf:.2f}")
         self.sentry_conf_readout_var.set(f"{sentry_conf:.2f}")
         self.min_track_frames_var.set(str(min_track_frames))
         self.min_box_area_pct_var.set(f"{min_box_area_pct:.1f}")
+        self.safe_grace_var.set(f"{safe_grace_secs:.1f}")
         self.min_sharpness_var.set(f"{min_sharpness:.1f}")
         self.log_async(
             f"Settings saved (sim={threshold:.2f}, watchlist_conf={watchlist_conf:.2f}, "
             f"sentry_conf={sentry_conf:.2f}, imgsz={yolo_imgsz}, min_frames={min_track_frames}, "
-            f"min_area={min_box_area_pct:.1f}%, min_sharp={min_sharpness:.1f})."
+            f"safe_pause={pause_safe}, safe_grace={safe_grace_secs:.1f}s, audio={record_audio}, "
+            f"min_sharp={min_sharpness:.1f})."
         )
         messagebox.showinfo("Settings Saved", "Configuration saved to sentra_config.json.", parent=self.root)
 

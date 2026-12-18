@@ -73,9 +73,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "yolo_imgsz": YOLO_IMGSZ,
     "hold_seconds": 10.0,
     "sentry_grace_seconds": 2.0,
+    "sentry_pause_when_safe_present": True,
+    "sentry_safe_grace_seconds": 3.0,
     "preroll_seconds": 3.0,
     "max_clip_seconds": 60.0,
     "target_fps": 14.0,
+    "record_audio": True,
+    "show_console": False,
     "enroll_min_face_px": ENROLL_MIN_FACE_PX,
     "enroll_min_det_score": ENROLL_MIN_DET_SCORE,
     "enroll_min_luma": ENROLL_MIN_LUMA,
@@ -182,6 +186,11 @@ class ConfigManager:
                 merged["mode"] = "watchlist"
             if merged.get("yolo_imgsz") not in YOLO_IMGSZ_OPTIONS:
                 merged["yolo_imgsz"] = YOLO_IMGSZ
+            merged["show_console"] = bool(merged.get("show_console", False))
+            merged["sentry_pause_when_safe_present"] = bool(
+                merged.get("sentry_pause_when_safe_present", True)
+            )
+            merged["record_audio"] = bool(merged.get("record_audio", True))
 
             self._data = merged
             if not self._path.exists():

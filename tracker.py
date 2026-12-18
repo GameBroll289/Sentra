@@ -78,19 +78,20 @@ def compute_iou(box_a: tuple[int, int, int, int], box_b: tuple[int, int, int, in
     return float(inter / union)
 
 
-def estimate_face_yaw(face: Any) -> tuple[float, str]:
+def estimate_face_pose(face: Any) -> tuple[float, float, str]:
     """
-    Estimate head yaw angle in degrees from InsightFace face attributes.
+    Estimate head (yaw, pitch) angles in degrees from InsightFace face attributes.
 
-    Uses 3D head pose yaw (face.pose[1]) when available, falling back to
-    2D 5-point eye/nose landmark ratio.
+    Uses 3D head pose (face.pose = [pitch, yaw, roll]) when available, falling
+    back to 2D 5-point eye/nose/mouth landmark ratios.
     """
     pose = getattr(face, "pose", None)
     if pose is not None and len(pose) >= 3:
         try:
+            pitch = float(pose[0])
             yaw = float(pose[1])
-            if np.isfinite(yaw):
-                return yaw, "3D Pose"
+            if np.isfinite(yaw) and np.isfinite(pitch):
+                return yaw, pitch, "3D Pose"
         except Exception:
             pass
 
@@ -101,17 +102,41 @@ def estimate_face_yaw(face: Any) -> tuple[float, str]:
         nose_x = float(kps[2][0])
         eye_mid_x = (left_eye_x + right_eye_x) / 2.0
         eye_dist = max(1.0, abs(right_eye_x - left_eye_x))
-        ratio = (nose_x - eye_mid_x) / eye_dist
-        return float(ratio * 50.0), "2D Ratio"
+        yaw_est = float(((nose_x - eye_mid_x) / eye_dist) * 50.0)
 
-    return 0.0, "Fallback"
+        pitch_est = 0.0
+        if len(kps) >= 5:
+            eye_mid_y = (float(kps[0][1]) + float(kps[1][1])) / 2.0
+            nose_y = float(kps[2][1])
+            mouth_mid_y = (float(kps[3][1]) + float(kps[4][1])) / 2.0
+            face_vspan = max(1.0, mouth_mid_y - eye_mid_y)
+            v_ratio = (nose_y - eye_mid_y) / face_vspan
+            # Neutral nose sits near 0.50 between eyes and mouth; smaller = looking up (+)
+            pitch_est = float((0.50 - v_ratio) * 75.0)
+
+        return yaw_est, pitch_est, "2D Ratio"
+
+    return 0.0, 0.0, "Fallback"
 
 
-ANGLE_ORDER = ("front", "left", "right")
-ANGLE_DISPLAY_LABELS = {
-    "front": ("1/3 Front", "Look straight ahead (|yaw| <= 8.5d)"),
-    "left": ("2/3 Left", "Turn head LEFT (yaw < -13d)"),
-    "right": ("3/3 Right", "Turn head RIGHT (yaw > 13d)"),
+def estimate_face_yaw(face: Any) -> tuple[float, str]:
+    """Compatibility helper returning (yaw_deg, source)."""
+    yaw, _pitch, src = estimate_face_pose(face)
+    return yaw, src
+
+
+INITIAL_PASS_ANGLES = ("front", "left", "right")
+EXTENDED_PASS_ANGLES = ("up", "down", "far_left", "far_right")
+
+ANGLE_SPECS: dict[str, tuple[str, str]] = {
+    "front": ("Front", "Look straight ahead (|yaw| <= 8.5d)"),
+    "left": ("Left", "Turn head LEFT (yaw < -13d)"),
+    "right": ("Right", "Turn head RIGHT (yaw > 13d)"),
+    "up": ("Slight Up", "Tilt head SLIGHTLY UP (+10d)"),
+    "down": ("Slight Down", "Tilt head SLIGHTLY DOWN (-10d)"),
+    "far_left": ("Far Left", "Turn head FAR LEFT (yaw <= -24d)"),
+    "far_right": ("Far Right", "Turn head FAR RIGHT (yaw >= +24d)"),
+    "snap": ("Extra Shot", "Align face & click Snap"),
 }
 
 
@@ -134,6 +159,8 @@ class CapturedAngle:
     yaw: float
     det_score: float
     mean_luma: float
+    pitch: float = 0.0
+    shot_id: int = 0
 
 
 def ensure_trimmed_face_app(
@@ -322,13 +349,21 @@ def assess_face_quality(
     )
 
 
-def _check_target_angle(angle: str, yaw: float) -> tuple[bool, str]:
+def _check_target_angle(angle: str, yaw: float, pitch: float = 0.0) -> tuple[bool, str]:
     if angle == "front":
-        return (abs(yaw) <= 8.5), "Look straight ahead"
+        return (abs(yaw) <= 8.5 and abs(pitch) <= 14.0), "Look straight ahead"
     if angle == "left":
         return (yaw < -13.0), "Turn head LEFT"
     if angle == "right":
         return (yaw > 13.0), "Turn head RIGHT"
+    if angle == "up":
+        return (pitch >= 10.0), "Tilt head SLIGHTLY UP"
+    if angle == "down":
+        return (pitch <= -10.0), "Tilt head SLIGHTLY DOWN"
+    if angle == "far_left":
+        return (yaw <= -24.0), "Turn head FAR LEFT (25-35d)"
+    if angle == "far_right":
+        return (yaw >= 24.0), "Turn head FAR RIGHT (25-35d)"
     return False, "Align face"
 
 
@@ -351,13 +386,13 @@ class TrackState:
 
 class FaceEnrollmentSession:
     """
-    Hold-Steady + Best-Shot Burst 1-Go 3-Angle FaceID enrollment controller.
+    Hold-Steady + Best-Shot Burst multi-pass FaceID enrollment controller.
 
-    Sequentially captures Front (|yaw| <= 8.5 deg), Left (yaw < -13 deg), and
-    Right (yaw > 13 deg). Live preview frames run face detection + landmarks only
-    (no ArcFace embeddings). Each angle requires FIQA quality checks, steady face
-    center, and a ~1.2s burst window selecting only the sharpest frame, followed
-    by ArcFace embedding verification before opening the pre-save Review Dialog.
+    Supports:
+      - Initial 3-angle scan (Front, Left, Right)
+      - Extended 180-deg visible-face scan (Slight Up, Slight Down, Far Left, Far Right)
+      - Additional unlimited passes (e.g., glasses on/off, different lighting)
+      - Single-shot delete/retake and manual "Snap Current Angle" override
     """
 
     def __init__(
@@ -366,7 +401,7 @@ class FaceEnrollmentSession:
         custom_message: Optional[str],
         config: ConfigManager,
         database: FaceDatabase,
-        on_ready_for_review: Callable[[dict[str, CapturedAngle]], None],
+        on_ready_for_review: Callable[[list[CapturedAngle]], None],
         log_callback: Optional[Callable[[str], None]] = None,
     ) -> None:
         self.person_name = person_name
@@ -376,7 +411,13 @@ class FaceEnrollmentSession:
         self._on_ready_for_review = on_ready_for_review
         self._log_cb = log_callback
 
-        self.captured: dict[str, CapturedAngle] = {}
+        self.captured_shots: list[CapturedAngle] = []
+        self._next_shot_id: int = 1
+        self._pass_angles: list[str] = list(INITIAL_PASS_ANGLES)
+        self._pass_done: list[str] = []
+        self._pending_angles: list[str] = list(INITIAL_PASS_ANGLES)
+        self._pass_label: str = "Initial 3-Angle Scan"
+
         self.cancelled: bool = False
         self.finished: bool = False
         self.review_pending: bool = False
@@ -410,27 +451,84 @@ class FaceEnrollmentSession:
         self.review_pending = False
         self._reset_burst()
 
-    def retake_angle(self, angle: str) -> None:
-        """Discard a single locked angle and re-run best-shot capture for it."""
-        self.captured.pop(angle, None)
+    def start_extended_scan(self) -> None:
+        """Begin extended visible-face 180-deg pass (Up, Down, Far Left, Far Right)."""
+        self._pass_angles = list(EXTENDED_PASS_ANGLES)
+        self._pass_done = []
+        self._pending_angles = list(EXTENDED_PASS_ANGLES)
+        self._pass_label = "Extended 180d Scan"
+        self.review_pending = False
+        self.finished = False
+        self._prev_center = None
+        self._reset_burst()
+
+    def start_additional_pass(self) -> None:
+        """Begin another 3-angle pass (e.g., glasses on/off) and append to session shots."""
+        self._pass_angles = list(INITIAL_PASS_ANGLES)
+        self._pass_done = []
+        self._pending_angles = list(INITIAL_PASS_ANGLES)
+        self._pass_label = "Extra Pass"
+        self.review_pending = False
+        self.finished = False
+        self._prev_center = None
+        self._reset_burst()
+
+    def delete_shot(self, shot_id: int) -> None:
+        """Remove one shot by shot_id from the pending review session."""
+        self.captured_shots = [s for s in self.captured_shots if s.shot_id != shot_id]
+
+    def retake_shot(self, shot_id: int) -> None:
+        """Discard one shot by shot_id and re-scan its target angle."""
+        target_angle = "front"
+        remaining: list[CapturedAngle] = []
+        for s in self.captured_shots:
+            if s.shot_id == shot_id:
+                target_angle = s.angle if s.angle in ANGLE_SPECS and s.angle != "snap" else "front"
+            else:
+                remaining.append(s)
+        self.captured_shots = remaining
+        self._pass_angles = [target_angle]
+        self._pass_done = []
+        self._pending_angles = [target_angle]
+        title = ANGLE_SPECS.get(target_angle, ("Angle", ""))[0]
+        self._pass_label = f"Retake {title}"
         self.review_pending = False
         self.finished = False
         self._prev_center = None
         self._reset_burst()
 
     def retake_all(self) -> None:
-        """Discard all captured angles and restart sequential 1-Go capture."""
-        self.captured.clear()
+        """Discard all captured shots and restart the initial 3-angle capture."""
+        self.captured_shots.clear()
+        self._pass_angles = list(INITIAL_PASS_ANGLES)
+        self._pass_done = []
+        self._pending_angles = list(INITIAL_PASS_ANGLES)
+        self._pass_label = "Initial 3-Angle Scan"
         self.review_pending = False
         self.finished = False
         self._prev_center = None
         self._reset_burst()
 
     def _current_target_angle(self) -> Optional[str]:
-        for angle in ANGLE_ORDER:
-            if angle not in self.captured:
-                return angle
-        return None
+        return self._pending_angles[0] if self._pending_angles else None
+
+    def _commit_shot(self, shot: CapturedAngle) -> None:
+        shot.shot_id = self._next_shot_id
+        self._next_shot_id += 1
+        self.captured_shots.append(shot)
+
+        if self._pending_angles and self._pending_angles[0] == shot.angle:
+            self._pending_angles.pop(0)
+        elif shot.angle in self._pending_angles:
+            self._pending_angles.remove(shot.angle)
+        self._pass_done.append(shot.angle)
+
+        self._reset_burst()
+        self._prev_center = None
+
+        if not self._pending_angles:
+            self.review_pending = True
+            self._on_ready_for_review(list(self.captured_shots))
 
     def process_frame(self, frame_bgr: np.ndarray) -> np.ndarray:
         """Analyze full frame for FIQA + steadiness + best-shot burst and draw HUD."""
@@ -446,8 +544,8 @@ class FaceEnrollmentSession:
             cv2.addWeighted(overlay, 0.72, display, 0.28, 0, display)
             cv2.putText(
                 display,
-                "Reviewing captured FaceID angles...",
-                (max(20, w // 2 - 190), h // 2),
+                f"Reviewing {len(self.captured_shots)} captured shot(s)...",
+                (max(20, w // 2 - 200), h // 2),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.75,
                 (235, 242, 255),
@@ -471,7 +569,7 @@ class FaceEnrollmentSession:
 
         current_angle = self._current_target_angle()
         min_label = f"{min_sharpness:.0f}" if min_sharpness > 0.0 else "OFF"
-        yaw_text = "Yaw: --"
+        pose_text = "Yaw: --  Pitch: --"
         sharp_text = f"Sharp: -- / Min: {min_label}"
         coach_text = "Look at camera"
         coach_color = (80, 205, 255)
@@ -502,8 +600,8 @@ class FaceEnrollmentSession:
                     self._reset_burst()
             else:
                 face = faces[0]
-                yaw, yaw_src = estimate_face_yaw(face)
-                yaw_text = f"Yaw: {yaw:+.1f}d ({yaw_src})"
+                yaw, pitch, yaw_src = estimate_face_pose(face)
+                pose_text = f"Yaw: {yaw:+.1f}d  Pitch: {pitch:+.1f}d ({yaw_src})"
 
                 fiqa = assess_face_quality(
                     frame_bgr=frame_bgr,
@@ -521,6 +619,7 @@ class FaceEnrollmentSession:
                         frame_bgr=frame_bgr.copy(),
                         sharpness=fiqa.sharpness,
                         yaw=yaw,
+                        pitch=pitch,
                         det_score=fiqa.det_score,
                         mean_luma=fiqa.mean_luma,
                     )
@@ -529,16 +628,11 @@ class FaceEnrollmentSession:
                         verified_face is not None
                         and getattr(verified_face, "embedding", None) is not None
                     ):
-                        self.captured[current_angle] = manual_candidate
                         self._log(
                             f"Manual Snap captured '{current_angle}' for '{self.person_name}' "
-                            f"(sharp={manual_candidate.sharpness:.1f}, yaw={manual_candidate.yaw:+.1f}d)."
+                            f"(sharp={manual_candidate.sharpness:.1f}, yaw={yaw:+.1f}d, pitch={pitch:+.1f}d)."
                         )
-                        self._reset_burst()
-                        self._prev_center = None
-                        if len(self.captured) == len(ANGLE_ORDER):
-                            self.review_pending = True
-                            self._on_ready_for_review(dict(self.captured))
+                        self._commit_shot(manual_candidate)
                         return display
                     else:
                         self._log(
@@ -555,7 +649,7 @@ class FaceEnrollmentSession:
                     is_steady = False
                 self._prev_center = fiqa.center
 
-                angle_ok, angle_hint = _check_target_angle(current_angle, yaw)
+                angle_ok, angle_hint = _check_target_angle(current_angle, yaw, pitch)
 
                 if not fiqa.passed:
                     coach_text = fiqa.reason
@@ -576,6 +670,7 @@ class FaceEnrollmentSession:
                         frame_bgr=frame_bgr.copy(),
                         sharpness=fiqa.sharpness,
                         yaw=yaw,
+                        pitch=pitch,
                         det_score=fiqa.det_score,
                         mean_luma=fiqa.mean_luma,
                     )
@@ -615,18 +710,12 @@ class FaceEnrollmentSession:
                             verified_face is not None
                             and getattr(verified_face, "embedding", None) is not None
                         ):
-                            self.captured[current_angle] = best
                             self._log(
                                 f"FaceID locked '{current_angle}' for '{self.person_name}' "
                                 f"(sharpness={best.sharpness:.1f}, yaw={best.yaw:+.1f}d, "
-                                f"det={best.det_score:.2f})."
+                                f"pitch={best.pitch:+.1f}d, det={best.det_score:.2f})."
                             )
-                            self._reset_burst()
-                            self._prev_center = None
-
-                            if len(self.captured) == len(ANGLE_ORDER):
-                                self.review_pending = True
-                                self._on_ready_for_review(dict(self.captured))
+                            self._commit_shot(best)
                         else:
                             self._log(
                                 f"FaceID burst frame for '{current_angle}' failed ArcFace extraction — retrying."
@@ -642,30 +731,28 @@ class FaceEnrollmentSession:
         cv2.rectangle(overlay, (0, 0), (w, hud_h), (16, 20, 28), -1)
         cv2.addWeighted(overlay, 0.80, display, 0.20, 0, display)
 
-        step_label = (
-            ANGLE_DISPLAY_LABELS[current_angle][0]
-            if current_angle in ANGLE_DISPLAY_LABELS
-            else "Review"
-        )
+        pass_total = len(self._pass_angles)
+        pass_step = min(pass_total, len(self._pass_done) + 1)
+        angle_title = ANGLE_SPECS.get(current_angle or "", ("Review", ""))[0]
         cv2.putText(
             display,
-            f"FACEID SCAN: {self.person_name}  |  Step: {step_label}",
+            f"{self.person_name} | {self._pass_label}: {pass_step}/{pass_total} {angle_title} (Total: {len(self.captured_shots)})",
             (14, 24),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.60,
+            0.56,
             (240, 245, 255),
             2,
             cv2.LINE_AA,
         )
 
-        # Live yaw, sharpness & latency readout
-        metrics_line = f"{yaw_text}   |   {sharp_text}   |   {self._last_latency_ms:.0f} ms"
+        # Live pose, sharpness & latency readout
+        metrics_line = f"{pose_text}   |   {sharp_text}   |   {self._last_latency_ms:.0f} ms"
         cv2.putText(
             display,
             metrics_line,
             (14, 48),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.48,
+            0.46,
             (185, 215, 245),
             1,
             cv2.LINE_AA,
@@ -683,11 +770,11 @@ class FaceEnrollmentSession:
             cv2.LINE_AA,
         )
 
-        # Step checklist badges
+        # Active pass checklist badges
         bx = 14
-        for idx, key in enumerate(ANGLE_ORDER, start=1):
-            done = key in self.captured
-            active = key == current_angle
+        for idx, key in enumerate(self._pass_angles, start=1):
+            done = idx <= len(self._pass_done)
+            active = (not done) and (key == current_angle)
             if done:
                 color = (70, 225, 95)
                 prefix = "[OK]"
@@ -697,18 +784,19 @@ class FaceEnrollmentSession:
             else:
                 color = (115, 130, 150)
                 prefix = "[  ]"
-            text = f"{prefix} {idx}/3 {key.upper()}"
+            short_lbl = ANGLE_SPECS.get(key, (key.upper(), ""))[0]
+            text = f"{prefix} {idx}/{pass_total} {short_lbl}"
             cv2.putText(
                 display,
                 text,
                 (bx, 96),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.47,
+                0.45,
                 color,
                 2 if (done or active) else 1,
                 cv2.LINE_AA,
             )
-            bx += 145
+            bx += 148
 
         # Best-shot burst countdown progress bar
         if self._burst_angle and self._burst_best is not None:
@@ -758,6 +846,7 @@ class TwoStageTracker:
         self._yolo_error: Optional[str] = None
         self._tracks: dict[int, TrackState] = {}
         self._enrollment: Optional[FaceEnrollmentSession] = None
+        self._last_safe_seen_ts: float = 0.0
 
     def _log(self, message: str) -> None:
         if self._log_cb:
@@ -787,16 +876,18 @@ class TwoStageTracker:
         """Clear active track state (e.g., when switching modes or finishing enrollment)."""
         with self._lock:
             self._tracks.clear()
+            self._last_safe_seen_ts = 0.0
 
     def start_enrollment(
         self,
         person_name: str,
         custom_message: Optional[str],
-        on_ready_for_review: Callable[[dict[str, CapturedAngle]], None],
+        on_ready_for_review: Callable[[list[CapturedAngle]], None],
     ) -> None:
         """Enter 1-Go 3-Angle FaceID enrollment mode (pauses YOLO11n tracking)."""
         with self._lock:
             self._tracks.clear()
+            self._last_safe_seen_ts = 0.0
             self._enrollment = FaceEnrollmentSession(
                 person_name=person_name,
                 custom_message=custom_message,
@@ -806,14 +897,32 @@ class TwoStageTracker:
                 log_callback=self._log_cb,
             )
 
-    def retake_enrollment_angle(self, angle: str) -> None:
-        """Discard a single angle and resume scanning for it."""
+    def start_extended_enrollment_scan(self) -> None:
+        """Continue active enrollment session into the Extended 180-deg visible-face pass."""
         with self._lock:
             if self._enrollment is not None:
-                self._enrollment.retake_angle(angle)
+                self._enrollment.start_extended_scan()
+
+    def start_additional_enrollment_pass(self) -> None:
+        """Add another 3-angle pass (e.g., glasses on/off) to the active enrollment session."""
+        with self._lock:
+            if self._enrollment is not None:
+                self._enrollment.start_additional_pass()
+
+    def delete_enrollment_shot(self, shot_id: int) -> None:
+        """Delete a single shot from the active enrollment session."""
+        with self._lock:
+            if self._enrollment is not None:
+                self._enrollment.delete_shot(shot_id)
+
+    def retake_enrollment_shot(self, shot_id: int) -> None:
+        """Discard a single shot by shot_id and re-scan its target angle."""
+        with self._lock:
+            if self._enrollment is not None:
+                self._enrollment.retake_shot(shot_id)
 
     def retake_all_enrollment(self) -> None:
-        """Discard all captured angles and restart the 1-Go FaceID scan."""
+        """Discard all captured shots and restart the 1-Go FaceID scan."""
         with self._lock:
             if self._enrollment is not None:
                 self._enrollment.retake_all()
@@ -1040,8 +1149,27 @@ class TwoStageTracker:
                     f"(score={sim_score:.2f} >= {threshold:.2f}) -> {tr.status} (ArcFace cached)."
                 )
 
+        # Determine Sentry Safe-Pause state so UNKNOWN tracks stay yellow while paused
+        safe_paused = False
+        if mode == "sentry" and bool(snap.get("sentry_pause_when_safe_present", True)):
+            safe_grace = max(0.0, float(snap.get("sentry_safe_grace_seconds", 3.0)))
+            if any(t.status == "SAFE" for t in active_tracks):
+                self._last_safe_seen_ts = now
+                safe_paused = True
+            elif self._last_safe_seen_ts > 0.0 and (now - self._last_safe_seen_ts) < safe_grace:
+                safe_paused = True
+        else:
+            self._last_safe_seen_ts = 0.0
+
         # Render annotated frame for Live Monitor
-        annotated = self._draw_tracks(frame_bgr, active_tracks, mode, sentry_grace, now)
+        annotated = self._draw_tracks(
+            frame_bgr,
+            active_tracks,
+            mode,
+            sentry_grace,
+            now,
+            safe_paused=safe_paused,
+        )
         # Return shallow snapshots for thread-safe downstream consumption
         snapshots = [
             TrackState(
@@ -1070,6 +1198,7 @@ class TwoStageTracker:
         mode: str,
         sentry_grace: float,
         now: float,
+        safe_paused: bool = False,
     ) -> np.ndarray:
         out = frame_bgr.copy()
         for tr in tracks:
@@ -1085,12 +1214,13 @@ class TwoStageTracker:
                 if tr.arcface_cached:
                     label += " (cached)"
             else:
-                if mode == "sentry" and (now - tr.first_seen) >= sentry_grace:
+                if mode == "sentry" and not safe_paused and (now - tr.first_seen) >= sentry_grace:
                     color = COLOR_TARGET
                     label = f"ID #{tr.track_id} INTRUDER [P:{tr.person_conf:.2f}]"
                 else:
                     color = COLOR_UNKNOWN
-                    label = f"ID #{tr.track_id} Unknown [P:{tr.person_conf:.2f}]"
+                    suffix = " (Safe Paused)" if (mode == "sentry" and safe_paused) else ""
+                    label = f"ID #{tr.track_id} Unknown{suffix} [P:{tr.person_conf:.2f}]"
 
             cv2.rectangle(out, (x1, y1), (x2, y2), color, 2)
 

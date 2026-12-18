@@ -8,10 +8,11 @@ prunes orphaned custom alert messages from sentra_config.json when folders are d
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Sequence, Union
 
 import cv2
 import numpy as np
@@ -338,14 +339,26 @@ class FaceDatabase:
             return best_name, best_score
         return None, max(0.0, best_score)
 
+    @staticmethod
+    def _next_unique_jpg_path(person_dir: Path, tag: str) -> Path:
+        """Return a unique JPEG path inside person_dir so existing shots are never overwritten."""
+        safe_tag = re.sub(r"[^a-zA-Z0-9_-]", "_", (tag or "shot").strip()).strip("_") or "shot"
+        idx = 1
+        while True:
+            candidate = person_dir / f"{safe_tag}_{idx:02d}.jpg"
+            if not candidate.exists():
+                return candidate
+            idx += 1
+
     def save_enrolled_angles(
         self,
         raw_name: str,
-        angle_frames_bgr: dict[str, np.ndarray],
+        angle_frames_bgr: Union[dict[str, np.ndarray], Sequence[tuple[str, np.ndarray]]],
         custom_message: Optional[str] = None,
     ) -> tuple[bool, str]:
         """
-        Save captured 1-Go FaceID frames (front.jpg, left.jpg, right.jpg) and reload DB.
+        Append captured FaceID frames to known_faces/<PersonName>/ with unique filenames
+        (e.g., front_01.jpg, left_01.jpg, up_01.jpg) and reload the ArcFace database.
         """
         person_name = sanitize_person_name(raw_name)
         if not person_name:
@@ -354,20 +367,92 @@ class FaceDatabase:
         person_dir = self._faces_dir / person_name
         person_dir.mkdir(parents=True, exist_ok=True)
 
+        items = (
+            list(angle_frames_bgr.items())
+            if isinstance(angle_frames_bgr, dict)
+            else list(angle_frames_bgr)
+        )
+
         saved_count = 0
-        for angle_key, frame in angle_frames_bgr.items():
-            out_path = person_dir / f"{angle_key}.jpg"
+        for angle_key, frame in items:
+            out_path = self._next_unique_jpg_path(person_dir, str(angle_key))
             if _write_image_unicode(out_path, frame):
                 saved_count += 1
 
         if saved_count == 0:
             return False, "Failed to write enrolled face images to disk."
 
-        if custom_message is not None:
+        if custom_message is not None and custom_message.strip():
             self._config.set_custom_message(person_name, custom_message)
 
         self.reload_now()
-        return True, f"Enrolled '{person_name}' with {saved_count} angle(s)."
+        people, embs = self.get_stats()
+        person_embs = self._identities.get(person_name)
+        total_for_person = int(person_embs.shape[0]) if person_embs is not None else saved_count
+        return (
+            True,
+            f"Saved {saved_count} shot(s) for '{person_name}' "
+            f"(total references: {total_for_person}; DB: {people} people / {embs} embeddings).",
+        )
+
+    def enroll_from_image_files(
+        self,
+        raw_name: str,
+        image_paths: Sequence[str],
+        custom_message: Optional[str] = None,
+    ) -> tuple[bool, str, int, list[str]]:
+        """
+        Validate one or more static image files, append valid faces into
+        known_faces/<PersonName>/ with unique names, and reload the database once.
+        """
+        person_name = sanitize_person_name(raw_name)
+        if not person_name:
+            return False, "Invalid person name.", 0, []
+        if not image_paths:
+            return False, "No image files selected.", 0, []
+
+        person_dir = self._faces_dir / person_name
+        person_dir.mkdir(parents=True, exist_ok=True)
+
+        saved_count = 0
+        skipped: list[str] = []
+
+        for raw_path in image_paths:
+            src = Path(raw_path)
+            if not src.exists():
+                skipped.append(f"{src.name} (missing)")
+                continue
+
+            img = _read_image_unicode(src)
+            if img is None:
+                skipped.append(f"{src.name} (unreadable)")
+                continue
+
+            face = self.extract_largest_face(img)
+            if face is None or getattr(face, "embedding", None) is None:
+                skipped.append(f"{src.name} (no face detected)")
+                self._log(f"Image Enroll skipped {src.name}: no detectable face.")
+                continue
+
+            stem = sanitize_person_name(src.stem) or "photo"
+            dest = self._next_unique_jpg_path(person_dir, stem)
+            if not _write_image_unicode(dest, img):
+                skipped.append(f"{src.name} (write error)")
+                continue
+            saved_count += 1
+
+        if saved_count == 0:
+            detail = f" Skipped: {', '.join(skipped)}" if skipped else ""
+            return False, f"No valid face images could be enrolled.{detail}", 0, skipped
+
+        if custom_message is not None and custom_message.strip():
+            self._config.set_custom_message(person_name, custom_message)
+
+        self.reload_now()
+        msg = f"Added {saved_count} image(s) to '{person_name}'."
+        if skipped:
+            msg += f" Skipped {len(skipped)}: {', '.join(skipped)}."
+        return True, msg, saved_count, skipped
 
     def enroll_from_image_file(
         self,
@@ -375,38 +460,10 @@ class FaceDatabase:
         image_path: str,
         custom_message: Optional[str] = None,
     ) -> tuple[bool, str]:
-        """Validate a static image file contains a face, copy into known_faces/, and reload."""
-        person_name = sanitize_person_name(raw_name)
-        if not person_name:
-            return False, "Invalid person name."
-
-        src = Path(image_path)
-        if not src.exists():
-            return False, "Selected image file does not exist."
-
-        img = _read_image_unicode(src)
-        if img is None:
-            return False, "Could not decode the selected image file."
-
-        face = self.extract_largest_face(img)
-        if face is None or getattr(face, "embedding", None) is None:
-            return False, "No detectable face found in the selected image."
-
-        person_dir = self._faces_dir / person_name
-        person_dir.mkdir(parents=True, exist_ok=True)
-
-        stem = sanitize_person_name(src.stem) or "photo"
-        dest = person_dir / f"{stem}.jpg"
-        idx = 1
-        while dest.exists():
-            dest = person_dir / f"{stem}_{idx}.jpg"
-            idx += 1
-
-        if not _write_image_unicode(dest, img):
-            return False, "Failed to save image into known_faces folder."
-
-        if custom_message is not None and custom_message.strip():
-            self._config.set_custom_message(person_name, custom_message)
-
-        self.reload_now()
-        return True, f"Enrolled '{person_name}' from {src.name}."
+        """Validate a single static image file, copy into known_faces/, and reload."""
+        ok, msg, _saved, _skipped = self.enroll_from_image_files(
+            raw_name=raw_name,
+            image_paths=[image_path],
+            custom_message=custom_message,
+        )
+        return ok, msg
