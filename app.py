@@ -214,6 +214,9 @@ class SentraApp:
         self._monitoring_event.set()
         self._frame_lock = threading.Lock()
         self._display_lock = threading.Lock()
+        self._fps_lock = threading.Lock()
+        self._cam_fps: float = 0.0
+        self._inf_fps: float = 0.0
         self._latest_raw_frame: Optional[np.ndarray] = None
         self._latest_display_frame: Optional[np.ndarray] = None
         self._cap: Optional[cv2.VideoCapture] = None
@@ -984,11 +987,23 @@ class SentraApp:
         self._camera_ready = True
         self.log_async(f"Webcam index {CAMERA_INDEX} opened successfully.")
 
+        fps_count = 0
+        fps_window_start = time.monotonic()
+
         while not self._stop_event.is_set():
             ok, frame = cap.read()
             if not ok or frame is None:
                 time.sleep(0.03)
                 continue
+
+            fps_count += 1
+            now = time.monotonic()
+            elapsed = now - fps_window_start
+            if elapsed >= 0.5:
+                with self._fps_lock:
+                    self._cam_fps = fps_count / elapsed
+                fps_count = 0
+                fps_window_start = now
 
             with self._frame_lock:
                 self._latest_raw_frame = frame
@@ -1002,9 +1017,15 @@ class SentraApp:
     def _inference_loop(self) -> None:
         self.tracker.initialize_models()
         last_processed_ref: Optional[np.ndarray] = None
+        inf_count = 0
+        inf_window_start = time.monotonic()
 
         while not self._stop_event.is_set():
             if not self._monitoring_event.is_set():
+                inf_count = 0
+                inf_window_start = time.monotonic()
+                with self._fps_lock:
+                    self._inf_fps = 0.0
                 time.sleep(0.05)
                 continue
 
@@ -1023,6 +1044,15 @@ class SentraApp:
             if not self.tracker.is_enrolling:
                 mode = str(self.config.get("mode", "watchlist"))
                 self.recorder.update_state(mode, tracks)
+
+            inf_count += 1
+            now = time.monotonic()
+            elapsed = now - inf_window_start
+            if elapsed >= 0.5:
+                with self._fps_lock:
+                    self._inf_fps = inf_count / elapsed
+                inf_count = 0
+                inf_window_start = now
 
             with self._display_lock:
                 self._latest_display_frame = annotated
@@ -1098,7 +1128,32 @@ class SentraApp:
         if new_w != fw or new_h != fh:
             resized = cv2.resize(frame_bgr, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
         else:
-            resized = frame_bgr
+            resized = frame_bgr.copy()
+
+        with self._fps_lock:
+            inf_fps = self._inf_fps
+            cam_fps = self._cam_fps
+
+        fps_label = f"AI FPS: {inf_fps:.1f}  |  Cam FPS: {cam_fps:.1f}"
+        (tw, th), baseline = cv2.getTextSize(fps_label, cv2.FONT_HERSHEY_SIMPLEX, 0.52, 1)
+        pad_x, pad_y = 10, 6
+        x1, y2 = 10, max(th + pad_y * 2 + 4, new_h - 10)
+        x2, y1 = min(new_w - 4, x1 + tw + pad_x * 2), y2 - th - baseline - pad_y * 2
+
+        overlay = resized.copy()
+        cv2.rectangle(overlay, (x1, y1), (x2, y2), (15, 20, 28), -1)
+        cv2.addWeighted(overlay, 0.72, resized, 0.28, 0, resized)
+        cv2.rectangle(resized, (x1, y1), (x2, y2), (55, 72, 98), 1)
+        cv2.putText(
+            resized,
+            fps_label,
+            (x1 + pad_x, y2 - baseline - pad_y + 1),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.52,
+            (110, 245, 160),
+            1,
+            cv2.LINE_AA,
+        )
 
         rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
         pil_img = Image.fromarray(rgb)
