@@ -37,10 +37,20 @@ YOLO_MODEL_NAME = "yolo11n.pt"
 YOLO_IMGSZ = 320
 INSIGHTFACE_MODEL_NAME = "buffalo_l"
 INSIGHTFACE_DET_SIZE = (320, 320)
+INSIGHTFACE_ALLOWED_MODULES = ("detection", "recognition", "landmark_3d_68")
 ARCFACE_THROTTLE_SECONDS = 0.35
 ID_SWAP_IOU_THRESHOLD = 0.35
 FOLDER_SYNC_INTERVAL_SECONDS = 2.0
 ENROLL_DEBOUNCE_SECONDS = 0.55
+
+# 1-Go FaceID FIQA & burst defaults (CPU-optimized)
+ENROLL_MIN_FACE_PX = 120
+ENROLL_MIN_DET_SCORE = 0.70
+ENROLL_MIN_LUMA = 55.0
+ENROLL_MAX_LUMA = 215.0
+ENROLL_MIN_SHARPNESS = 80.0
+ENROLL_MAX_CENTER_SHIFT_PX = 12.0
+ENROLL_BURST_SECONDS = 1.2
 
 DEFAULT_MESSAGE_TEMPLATE = (
     "SENTRA ALERT [{mode}]: {name} detected at {time} "
@@ -55,6 +65,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "preroll_seconds": 3.0,
     "max_clip_seconds": 60.0,
     "target_fps": 14.0,
+    "enroll_min_face_px": ENROLL_MIN_FACE_PX,
+    "enroll_min_det_score": ENROLL_MIN_DET_SCORE,
+    "enroll_min_luma": ENROLL_MIN_LUMA,
+    "enroll_max_luma": ENROLL_MAX_LUMA,
+    "enroll_min_sharpness": ENROLL_MIN_SHARPNESS,
+    "enroll_max_center_shift_px": ENROLL_MAX_CENTER_SHIFT_PX,
+    "enroll_burst_seconds": ENROLL_BURST_SECONDS,
     "default_alert_message": DEFAULT_MESSAGE_TEMPLATE,
     "custom_messages": {},
     "meta_access_token": "",

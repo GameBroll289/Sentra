@@ -27,6 +27,7 @@ from PIL import Image, ImageTk
 from config import (
     APP_TITLE,
     CAMERA_INDEX,
+    ENROLL_MIN_SHARPNESS,
     KNOWN_FACES_DIR,
     ConfigManager,
     ensure_directories,
@@ -37,7 +38,7 @@ from config import (
 from database import FaceDatabase
 from notifier import WhatsAppNotifier
 from recorder import ClipRecorder
-from tracker import TwoStageTracker
+from tracker import CapturedAngle, TwoStageTracker
 
 # Dark modern palette
 BG_ROOT = "#0f141c"
@@ -195,6 +196,174 @@ class EnrollPersonDialog(tk.Toplevel):
         self.destroy()
 
 
+class FaceReviewDialog(tk.Toplevel):
+    """Pre-save review popup showing Front, Left, and Right best-shot thumbnails & sharpness."""
+
+    def __init__(
+        self,
+        parent: tk.Tk,
+        person_name: str,
+        captured: dict[str, CapturedAngle],
+        min_sharpness: float,
+    ) -> None:
+        super().__init__(parent)
+        self.title(f"Review FaceID Captures — {person_name}")
+        self.configure(bg=BG_PANEL)
+        self.resizable(False, False)
+        self.transient(parent)
+        self.grab_set()
+
+        self.action: tuple[str, Optional[str]] = ("cancel", None)
+        self._thumb_refs: list[ImageTk.PhotoImage] = []
+
+        root_box = tk.Frame(self, bg=BG_PANEL, padx=18, pady=16)
+        root_box.pack(fill="both", expand=True)
+
+        tk.Label(
+            root_box,
+            text=f"Review Captured Angles for '{person_name}'",
+            bg=BG_PANEL,
+            fg=FG_TEXT,
+            font=("Segoe UI", 13, "bold"),
+        ).pack(anchor="w")
+        tk.Label(
+            root_box,
+            text=f"Inspect sharpness (min threshold: {min_sharpness:.0f}) before saving to known_faces/{person_name}/.",
+            bg=BG_PANEL,
+            fg=FG_MUTED,
+            font=("Segoe UI", 9),
+        ).pack(anchor="w", pady=(2, 14))
+
+        cards_row = tk.Frame(root_box, bg=BG_PANEL)
+        cards_row.pack(fill="x")
+
+        for col_idx, (angle_key, title_txt) in enumerate(
+            [("front", "Front"), ("left", "Left"), ("right", "Right")]
+        ):
+            cap = captured[angle_key]
+            card = tk.Frame(
+                cards_row,
+                bg=BG_CARD,
+                padx=10,
+                pady=10,
+                highlightthickness=1,
+                highlightbackground=BORDER_COLOR,
+            )
+            card.grid(row=0, column=col_idx, padx=(0 if col_idx == 0 else 10, 0))
+
+            tk.Label(
+                card,
+                text=title_txt,
+                bg=BG_CARD,
+                fg=FG_TEXT,
+                font=("Segoe UI", 11, "bold"),
+            ).pack(pady=(0, 6))
+
+            thumb = self._make_thumbnail(cap.frame_bgr, 240, 180)
+            self._thumb_refs.append(thumb)
+            tk.Label(card, image=thumb, bg="#070a0f").pack()
+
+            tk.Label(
+                card,
+                text=f"Sharpness: {cap.sharpness:.1f} / {min_sharpness:.0f}",
+                bg=BG_CARD,
+                fg=COLOR_GREEN,
+                font=("Consolas", 9, "bold"),
+            ).pack(pady=(8, 2))
+
+            tk.Label(
+                card,
+                text=f"Yaw: {cap.yaw:+.1f}d  |  Det: {cap.det_score:.2f}",
+                bg=BG_CARD,
+                fg=FG_MUTED,
+                font=("Consolas", 8),
+            ).pack(pady=(0, 8))
+
+            tk.Button(
+                card,
+                text=f"Retake {title_txt}",
+                command=lambda k=angle_key: self._finish("retake", k),
+                bg=BG_PANEL,
+                fg=FG_TEXT,
+                activebackground=BORDER_COLOR,
+                activeforeground=FG_TEXT,
+                relief="flat",
+                padx=12,
+                pady=5,
+                font=("Segoe UI", 9),
+                cursor="hand2",
+            ).pack(fill="x")
+
+        btn_row = tk.Frame(root_box, bg=BG_PANEL)
+        btn_row.pack(fill="x", pady=(16, 0))
+
+        tk.Button(
+            btn_row,
+            text="Cancel",
+            command=lambda: self._finish("cancel", None),
+            bg=BG_CARD,
+            fg=COLOR_RED,
+            activebackground=BORDER_COLOR,
+            activeforeground=COLOR_RED,
+            relief="flat",
+            padx=14,
+            pady=7,
+            font=("Segoe UI", 9, "bold"),
+            cursor="hand2",
+        ).pack(side="left")
+
+        tk.Button(
+            btn_row,
+            text="Retake All",
+            command=lambda: self._finish("retake_all", None),
+            bg=BG_CARD,
+            fg=FG_TEXT,
+            activebackground=BORDER_COLOR,
+            activeforeground=FG_TEXT,
+            relief="flat",
+            padx=14,
+            pady=7,
+            font=("Segoe UI", 9),
+            cursor="hand2",
+        ).pack(side="left", padx=(8, 0))
+
+        tk.Button(
+            btn_row,
+            text="Save Profile",
+            command=lambda: self._finish("save", None),
+            bg=COLOR_GREEN,
+            fg="#09150d",
+            activebackground="#16a34a",
+            activeforeground="#ffffff",
+            relief="flat",
+            padx=18,
+            pady=7,
+            font=("Segoe UI", 10, "bold"),
+            cursor="hand2",
+        ).pack(side="right")
+
+        self.protocol("WM_DELETE_WINDOW", lambda: self._finish("cancel", None))
+        self.bind("<Escape>", lambda _e: self._finish("cancel", None))
+
+        self.update_idletasks()
+        px = parent.winfo_rootx() + (parent.winfo_width() - self.winfo_width()) // 2
+        py = parent.winfo_rooty() + (parent.winfo_height() - self.winfo_height()) // 2
+        self.geometry(f"+{max(0, px)}+{max(0, py)}")
+
+    def _make_thumbnail(self, frame_bgr: np.ndarray, max_w: int, max_h: int) -> ImageTk.PhotoImage:
+        fh, fw = frame_bgr.shape[:2]
+        scale = min(max_w / float(fw), max_h / float(fh))
+        nw = max(1, int(fw * scale))
+        nh = max(1, int(fh * scale))
+        resized = cv2.resize(frame_bgr, (nw, nh), interpolation=cv2.INTER_AREA)
+        rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
+        return ImageTk.PhotoImage(image=Image.fromarray(rgb))
+
+    def _finish(self, action: str, angle: Optional[str]) -> None:
+        self.action = (action, angle)
+        self.destroy()
+
+
 class SentraApp:
     """Main Tkinter desktop application for Sentra."""
 
@@ -222,6 +391,7 @@ class SentraApp:
         self._cap: Optional[cv2.VideoCapture] = None
         self._camera_ready: bool = False
         self._photo_image: Optional[ImageTk.PhotoImage] = None
+        self._active_review_dialog: Optional[FaceReviewDialog] = None
 
         # Core backend services
         self.database = FaceDatabase(
@@ -859,17 +1029,19 @@ class SentraApp:
             pady=3,
         ).pack(side="left", padx=(10, 0))
 
-        # Numeric timing settings
+        # Numeric timing & enrollment quality settings
         timing_specs = [
             ("Non-Detection Hold Timer (seconds):", "hold_var", 6),
             ("Sentry Grace Window (seconds):", "grace_var", 7),
             ("Pre-Roll Buffer (seconds):", "preroll_var", 8),
             ("Max Clip Length / Chunk (seconds):", "max_clip_var", 9),
+            ("Enroll Min Sharpness (Laplacian var):", "min_sharpness_var", 10),
         ]
         self.hold_var = tk.StringVar()
         self.grace_var = tk.StringVar()
         self.preroll_var = tk.StringVar()
         self.max_clip_var = tk.StringVar()
+        self.min_sharpness_var = tk.StringVar()
 
         for label_txt, attr_name, row_idx in timing_specs:
             tk.Label(
@@ -906,7 +1078,7 @@ class SentraApp:
             pady=8,
             font=("Segoe UI", 10, "bold"),
             cursor="hand2",
-        ).grid(row=10, column=1, sticky="w", padx=(14, 0), pady=(18, 0))
+        ).grid(row=11, column=1, sticky="w", padx=(14, 0), pady=(18, 0))
 
         wrapper.columnconfigure(1, weight=1)
 
@@ -1231,29 +1403,100 @@ class SentraApp:
         self.recorder.set_paused(True)
         self.log_async(
             f"Starting 1-Go FaceID Scan for '{person_name}' "
-            "(look Front, then Left, then Right)."
+            "(YOLO11n paused; sequential Front -> Left -> Right burst capture)."
         )
 
-        def _on_enroll_done(ok: bool, msg: str) -> None:
-            def _finish_ui() -> None:
-                self.recorder.set_paused(False)
-                self.tracker.reset_tracks()
-                if ok:
-                    self.log_async(f"FaceID Enrollment SUCCESS: {msg}")
-                    messagebox.showinfo("Enrollment Complete", msg, parent=self.root)
-                else:
-                    self.log_async(f"FaceID Enrollment FAILED: {msg}")
-                    messagebox.showerror("Enrollment Failed", msg, parent=self.root)
-
-            self.root.after(0, _finish_ui)
+        def _on_ready_for_review(captured_map: dict[str, CapturedAngle]) -> None:
+            self.root.after(
+                0,
+                lambda: self._open_faceid_review_dialog(
+                    person_name=person_name,
+                    custom_msg=custom_msg,
+                    captured_map=captured_map,
+                ),
+            )
 
         self.tracker.start_enrollment(
             person_name=person_name,
             custom_message=custom_msg if custom_msg else None,
-            on_complete=_on_enroll_done,
+            on_ready_for_review=_on_ready_for_review,
         )
 
+    def _open_faceid_review_dialog(
+        self,
+        person_name: str,
+        custom_msg: str,
+        captured_map: dict[str, CapturedAngle],
+    ) -> None:
+        if self._stop_event.is_set() or not self.tracker.is_enrolling:
+            return
+        if self._active_review_dialog is not None:
+            return
+
+        min_sharp = float(self.config.get("enroll_min_sharpness", ENROLL_MIN_SHARPNESS))
+        review_dlg = FaceReviewDialog(
+            self.root,
+            person_name=person_name,
+            captured=captured_map,
+            min_sharpness=min_sharp,
+        )
+        self._active_review_dialog = review_dlg
+        self.root.wait_window(review_dlg)
+        self._active_review_dialog = None
+
+        if self._stop_event.is_set():
+            return
+
+        action, target_angle = review_dlg.action
+        if action == "save":
+            self.log_async(f"Saving FaceID profile for '{person_name}'...")
+
+            def _save_worker() -> None:
+                frames_only = {k: v.frame_bgr for k, v in captured_map.items()}
+                ok, msg = self.database.save_enrolled_angles(
+                    person_name,
+                    frames_only,
+                    custom_msg if custom_msg else None,
+                )
+
+                def _done_ui() -> None:
+                    self.tracker.clear_enrollment()
+                    self.tracker.reset_tracks()
+                    self.recorder.set_paused(False)
+                    if ok:
+                        self.log_async(f"FaceID Enrollment SUCCESS: {msg}")
+                        messagebox.showinfo("Enrollment Complete", msg, parent=self.root)
+                    else:
+                        self.log_async(f"FaceID Enrollment FAILED: {msg}")
+                        messagebox.showerror("Enrollment Failed", msg, parent=self.root)
+
+                if not self._stop_event.is_set():
+                    self.root.after(0, _done_ui)
+
+            threading.Thread(
+                target=_save_worker,
+                name="Sentra-SaveProfile",
+                daemon=True,
+            ).start()
+        elif action == "retake" and target_angle in ("front", "left", "right"):
+            self.tracker.retake_enrollment_angle(target_angle)
+            self.log_async(f"Retaking '{target_angle}' angle for '{person_name}'...")
+        elif action == "retake_all":
+            self.tracker.retake_all_enrollment()
+            self.log_async(f"Restarting full 3-angle FaceID scan for '{person_name}'...")
+        else:
+            self.tracker.cancel_enrollment()
+            self.tracker.reset_tracks()
+            self.recorder.set_paused(False)
+            self.log_async(f"FaceID enrollment cancelled for '{person_name}' — nothing saved.")
+
     def _on_cancel_faceid_enroll(self) -> None:
+        if self._active_review_dialog is not None:
+            try:
+                self._active_review_dialog.destroy()
+            except Exception:
+                pass
+            self._active_review_dialog = None
         self.tracker.cancel_enrollment()
         self.recorder.set_paused(False)
         self.tracker.reset_tracks()
@@ -1403,6 +1646,7 @@ class SentraApp:
         self.grace_var.set(str(snap.get("sentry_grace_seconds", 2.0)))
         self.preroll_var.set(str(snap.get("preroll_seconds", 3.0)))
         self.max_clip_var.set(str(snap.get("max_clip_seconds", 60.0)))
+        self.min_sharpness_var.set(str(snap.get("enroll_min_sharpness", ENROLL_MIN_SHARPNESS)))
 
     def _on_save_settings(self) -> None:
         try:
@@ -1411,10 +1655,11 @@ class SentraApp:
             grace_secs = max(0.2, float(self.grace_var.get()))
             preroll_secs = max(0.0, float(self.preroll_var.get()))
             max_clip_secs = max(10.0, float(self.max_clip_var.get()))
+            min_sharpness = max(10.0, float(self.min_sharpness_var.get()))
         except ValueError:
             messagebox.showerror(
                 "Invalid Input",
-                "Timing controls must be valid numbers.",
+                "Timing and sharpness controls must be valid numbers.",
                 parent=self.root,
             )
             return
@@ -1437,11 +1682,13 @@ class SentraApp:
             sentry_grace_seconds=grace_secs,
             preroll_seconds=preroll_secs,
             max_clip_seconds=max_clip_secs,
+            enroll_min_sharpness=min_sharpness,
         )
         self.threshold_readout_var.set(f"{threshold:.2f}")
         self.log_async(
             f"Settings saved (threshold={threshold:.2f}, hold={hold_secs:.1f}s, "
-            f"grace={grace_secs:.1f}s, preroll={preroll_secs:.1f}s, max_clip={max_clip_secs:.0f}s)."
+            f"grace={grace_secs:.1f}s, preroll={preroll_secs:.1f}s, "
+            f"max_clip={max_clip_secs:.0f}s, min_sharpness={min_sharpness:.0f})."
         )
         messagebox.showinfo("Settings Saved", "Configuration saved to sentra_config.json.", parent=self.root)
 
@@ -1452,6 +1699,15 @@ class SentraApp:
         if self._stop_event.is_set():
             return
         self._stop_event.set()
+
+        if self._active_review_dialog is not None:
+            try:
+                self._active_review_dialog.destroy()
+            except Exception:
+                pass
+            self._active_review_dialog = None
+        self.tracker.cancel_enrollment()
+        self.recorder.set_paused(False)
 
         if self._capture_thread.is_alive():
             self._capture_thread.join(timeout=2.5)
