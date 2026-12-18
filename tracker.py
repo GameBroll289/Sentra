@@ -36,7 +36,12 @@ from config import (
     INSIGHTFACE_ALLOWED_MODULES,
     INSIGHTFACE_DET_SIZE,
     INSIGHTFACE_MODEL_NAME,
+    MIN_PERSON_BOX_AREA_RATIO,
+    MIN_PERSON_TRACK_FRAMES,
+    SENTRY_PERSON_CONF,
+    WATCHLIST_PERSON_CONF,
     YOLO_IMGSZ,
+    YOLO_IMGSZ_OPTIONS,
     YOLO_MODEL_NAME,
     ConfigManager,
 )
@@ -241,11 +246,12 @@ def assess_face_quality(
     min_sharpness: float,
 ) -> FaceQualityResult:
     """
-    Evaluate Face Image Quality Assessment (FIQA) on the inner face crop:
+    Evaluate Face Image Quality Assessment (FIQA) on the face crop:
       - Minimum bounding-box width/height
       - Minimum detector confidence
       - Mean grayscale luminance within [min_luma, max_luma]
-      - Laplacian variance sharpness on 10%-trimmed inner crop after 3x3 Gaussian blur
+      - Laplacian variance sharpness on a 160x160 normalized grayscale crop
+        (trimmed at most 2% per edge, no pre-blur so fine facial edges remain)
     """
     fh, fw = frame_bgr.shape[:2]
     raw_box = getattr(face, "bbox", (0, 0, 0, 0))
@@ -275,15 +281,16 @@ def assess_face_quality(
     mean_luma = float(np.mean(gray))
 
     ch, cw = gray.shape[:2]
-    trim_x = max(1, int(round(cw * 0.10)))
-    trim_y = max(1, int(round(ch * 0.10)))
+    trim_x = int(cw * 0.02)
+    trim_y = int(ch * 0.02)
     if cw > trim_x * 2 + 4 and ch > trim_y * 2 + 4:
         inner_gray = gray[trim_y : ch - trim_y, trim_x : cw - trim_x]
     else:
         inner_gray = gray
 
-    denoised = cv2.GaussianBlur(inner_gray, (3, 3), 0)
-    sharpness = float(cv2.Laplacian(denoised, cv2.CV_64F).var())
+    interp = cv2.INTER_AREA if (inner_gray.shape[1] > 160 or inner_gray.shape[0] > 160) else cv2.INTER_LINEAR
+    norm_gray = cv2.resize(inner_gray, (160, 160), interpolation=interp)
+    sharpness = float(cv2.Laplacian(norm_gray, cv2.CV_64F).var())
 
     if bw < min_face_px or bh < min_face_px:
         reason = "Move closer"
@@ -297,7 +304,7 @@ def assess_face_quality(
     elif mean_luma > max_luma:
         reason = "Fix lighting (too bright)"
         passed = False
-    elif sharpness < min_sharpness:
+    elif min_sharpness > 0.0 and sharpness < min_sharpness:
         reason = "Hold still (blurry)"
         passed = False
     else:
@@ -331,11 +338,15 @@ class TrackState:
     status: str = "UNKNOWN"  # "UNKNOWN" | "SAFE" | "TARGET"
     name: Optional[str] = None
     score: float = 0.0
+    person_conf: float = 0.0
     last_face_check: float = 0.0
     first_seen: float = 0.0
     last_seen: float = 0.0
     bbox: tuple[int, int, int, int] = (0, 0, 0, 0)
     arcface_cached: bool = False
+    consecutive_hits: int = 0
+    missed_frames: int = 0
+    confirmed: bool = False
 
 
 class FaceEnrollmentSession:
@@ -377,6 +388,11 @@ class FaceEnrollmentSession:
         self._burst_last_valid_ts: float = 0.0
         self._burst_best: Optional[CapturedAngle] = None
         self._last_latency_ms: float = 0.0
+        self._force_snap_requested: bool = False
+
+    def request_manual_snap(self) -> None:
+        """Request immediate capture of the current target angle on the next frame."""
+        self._force_snap_requested = True
 
     def _log(self, msg: str) -> None:
         if self._log_cb:
@@ -454,23 +470,31 @@ class FaceEnrollmentSession:
         burst_seconds = max(0.4, float(snap.get("enroll_burst_seconds", ENROLL_BURST_SECONDS)))
 
         current_angle = self._current_target_angle()
+        min_label = f"{min_sharpness:.0f}" if min_sharpness > 0.0 else "OFF"
         yaw_text = "Yaw: --"
-        sharp_text = f"Sharpness: -- / {min_sharpness:.0f}"
+        sharp_text = f"Sharp: -- / Min: {min_label}"
         coach_text = "Look at camera"
         coach_color = (80, 205, 255)
         box_color = COLOR_HUD_ACCENT
+
+        force_snap = self._force_snap_requested
+        self._force_snap_requested = False
 
         if current_angle is not None:
             if len(faces) == 0:
                 self._prev_center = None
                 coach_text = "No face detected"
                 coach_color = (90, 120, 255)
+                if force_snap:
+                    self._log("Manual Snap skipped: No face detected in frame.")
                 if self._burst_angle and (now - self._burst_last_valid_ts) > 0.55:
                     self._reset_burst()
             elif len(faces) > 1:
                 self._prev_center = None
                 coach_text = "Only 1 face in frame"
                 coach_color = (70, 70, 255)
+                if force_snap:
+                    self._log("Manual Snap skipped: Multiple faces detected in frame.")
                 for f in faces:
                     fx1, fy1, fx2, fy2 = [int(v) for v in f.bbox[:4]]
                     cv2.rectangle(display, (fx1, fy1), (fx2, fy2), (70, 70, 255), 2)
@@ -490,7 +514,36 @@ class FaceEnrollmentSession:
                     max_luma=max_luma,
                     min_sharpness=min_sharpness,
                 )
-                sharp_text = f"Sharpness: {fiqa.sharpness:.0f} / {min_sharpness:.0f}"
+
+                if force_snap:
+                    manual_candidate = CapturedAngle(
+                        angle=current_angle,
+                        frame_bgr=frame_bgr.copy(),
+                        sharpness=fiqa.sharpness,
+                        yaw=yaw,
+                        det_score=fiqa.det_score,
+                        mean_luma=fiqa.mean_luma,
+                    )
+                    verified_face = self._database.extract_largest_face(manual_candidate.frame_bgr)
+                    if (
+                        verified_face is not None
+                        and getattr(verified_face, "embedding", None) is not None
+                    ):
+                        self.captured[current_angle] = manual_candidate
+                        self._log(
+                            f"Manual Snap captured '{current_angle}' for '{self.person_name}' "
+                            f"(sharp={manual_candidate.sharpness:.1f}, yaw={manual_candidate.yaw:+.1f}d)."
+                        )
+                        self._reset_burst()
+                        self._prev_center = None
+                        if len(self.captured) == len(ANGLE_ORDER):
+                            self.review_pending = True
+                            self._on_ready_for_review(dict(self.captured))
+                        return display
+                    else:
+                        self._log(
+                            f"Manual Snap for '{current_angle}' failed ArcFace embedding check — hold face visible."
+                        )
 
                 if self._prev_center is not None:
                     shift = math.hypot(
@@ -539,6 +592,13 @@ class FaceEnrollmentSession:
                     coach_text = "Capturing sharpest frame..."
                     coach_color = (80, 235, 110)
                     box_color = (70, 220, 80)
+
+                if self._burst_angle == current_angle and self._burst_best is not None:
+                    sharp_text = (
+                        f"Sharp: {fiqa.sharpness:.0f} | Best: {self._burst_best.sharpness:.0f} / Min: {min_label}"
+                    )
+                else:
+                    sharp_text = f"Sharp: {fiqa.sharpness:.0f} / Min: {min_label}"
 
                 x1, y1, x2, y2 = fiqa.bbox
                 cv2.rectangle(display, (x1, y1), (x2, y2), box_color, 2)
@@ -758,6 +818,12 @@ class TwoStageTracker:
             if self._enrollment is not None:
                 self._enrollment.retake_all()
 
+    def snap_current_enrollment_angle(self) -> None:
+        """Trigger immediate manual capture of the active FaceID angle."""
+        with self._lock:
+            if self._enrollment is not None and not self._enrollment.review_pending:
+                self._enrollment.request_manual_snap()
+
     def cancel_enrollment(self) -> None:
         with self._lock:
             if self._enrollment is not None:
@@ -807,6 +873,16 @@ class TwoStageTracker:
         mode = str(snap.get("mode", "watchlist"))
         threshold = float(snap.get("similarity_threshold", 0.50))
         sentry_grace = float(snap.get("sentry_grace_seconds", 2.0))
+        active_person_conf = float(
+            snap.get("sentry_person_conf", SENTRY_PERSON_CONF)
+            if mode == "sentry"
+            else snap.get("watchlist_person_conf", WATCHLIST_PERSON_CONF)
+        )
+        yolo_imgsz = int(snap.get("yolo_imgsz", YOLO_IMGSZ))
+        if yolo_imgsz not in YOLO_IMGSZ_OPTIONS:
+            yolo_imgsz = YOLO_IMGSZ
+        min_track_frames = max(1, int(snap.get("min_person_track_frames", MIN_PERSON_TRACK_FRAMES)))
+        min_area_ratio = max(0.001, float(snap.get("min_person_box_area_ratio", MIN_PERSON_BOX_AREA_RATIO)))
         now = time.monotonic()
 
         # --- Stage 1: YOLO11n + ByteTrack (person only) ---
@@ -815,25 +891,32 @@ class TwoStageTracker:
             persist=True,
             tracker="bytetrack.yaml",
             classes=[0],
-            imgsz=YOLO_IMGSZ,
+            conf=active_person_conf,
+            imgsz=yolo_imgsz,
             verbose=False,
         )
 
         fh, fw = frame_bgr.shape[:2]
-        active_ids: list[int] = []
+        min_box_area = min_area_ratio * float(fw * fh)
+        seen_ids: set[int] = set()
         active_tracks: list[TrackState] = []
 
         with self._lock:
             if results and len(results) > 0 and results[0].boxes is not None:
                 boxes = results[0].boxes
                 xyxy_list = boxes.xyxy.cpu().numpy() if boxes.xyxy is not None else []
+                conf_list = (
+                    boxes.conf.cpu().tolist()
+                    if getattr(boxes, "conf", None) is not None
+                    else [active_person_conf] * len(xyxy_list)
+                )
                 ids_list = (
                     boxes.id.int().cpu().tolist()
                     if boxes.id is not None
                     else [None] * len(xyxy_list)
                 )
 
-                for coords, raw_id in zip(xyxy_list, ids_list):
+                for coords, raw_id, raw_conf in zip(xyxy_list, ids_list, conf_list):
                     if raw_id is None:
                         continue
                     tid = int(raw_id)
@@ -842,29 +925,51 @@ class TwoStageTracker:
                     x2 = max(x1 + 1, min(fw, int(coords[2])))
                     y2 = max(y1 + 1, min(fh, int(coords[3])))
 
+                    box_area = float((x2 - x1) * (y2 - y1))
+                    if box_area < min_box_area:
+                        continue
+
+                    p_conf = float(raw_conf)
+                    seen_ids.add(tid)
+
                     track = self._tracks.get(tid)
                     if track is None:
                         track = TrackState(
                             track_id=tid,
                             status="UNKNOWN",
+                            person_conf=p_conf,
                             first_seen=now,
                             last_seen=now,
                             bbox=(x1, y1, x2, y2),
+                            consecutive_hits=1,
+                            missed_frames=0,
+                            confirmed=(1 >= min_track_frames),
                         )
                         self._tracks[tid] = track
                     else:
                         track.last_seen = now
                         track.bbox = (x1, y1, x2, y2)
+                        track.person_conf = p_conf
+                        track.missed_frames = 0
+                        track.consecutive_hits += 1
+                        if not track.confirmed and track.consecutive_hits >= min_track_frames:
+                            track.confirmed = True
+                            track.first_seen = now
 
-                    active_ids.append(tid)
-                    active_tracks.append(track)
+                    if track.confirmed:
+                        active_tracks.append(track)
 
-            # Prune tracks lost by ByteTrack
-            stale_ids = [
-                tid
-                for tid, tr in self._tracks.items()
-                if tid not in active_ids and (now - tr.last_seen) > 1.5
-            ]
+            # Drop unconfirmed flickering tracks immediately; allow small miss grace on confirmed tracks
+            stale_ids: list[int] = []
+            for tid, tr in self._tracks.items():
+                if tid in seen_ids:
+                    continue
+                if not tr.confirmed:
+                    stale_ids.append(tid)
+                else:
+                    tr.missed_frames += 1
+                    if tr.missed_frames > 3 and (now - tr.last_seen) > 1.5:
+                        stale_ids.append(tid)
             for tid in stale_ids:
                 self._tracks.pop(tid, None)
 
@@ -944,11 +1049,15 @@ class TwoStageTracker:
                 status=t.status,
                 name=t.name,
                 score=t.score,
+                person_conf=t.person_conf,
                 last_face_check=t.last_face_check,
                 first_seen=t.first_seen,
                 last_seen=t.last_seen,
                 bbox=t.bbox,
                 arcface_cached=t.arcface_cached,
+                consecutive_hits=t.consecutive_hits,
+                missed_frames=t.missed_frames,
+                confirmed=t.confirmed,
             )
             for t in active_tracks
         ]
@@ -967,21 +1076,21 @@ class TwoStageTracker:
             x1, y1, x2, y2 = tr.bbox
             if tr.status == "SAFE":
                 color = COLOR_SAFE
-                label = f"ID #{tr.track_id} | SAFE: {tr.name} ({tr.score:.2f})"
+                label = f"ID #{tr.track_id} {tr.name} {tr.score:.2f} [P:{tr.person_conf:.2f}]"
                 if tr.arcface_cached:
-                    label += " (ArcFace cached)"
+                    label += " (cached)"
             elif tr.status == "TARGET":
                 color = COLOR_TARGET
-                label = f"ID #{tr.track_id} | TARGET: {tr.name} ({tr.score:.2f})"
+                label = f"ID #{tr.track_id} TARGET: {tr.name} {tr.score:.2f} [P:{tr.person_conf:.2f}]"
                 if tr.arcface_cached:
-                    label += " (ArcFace cached)"
+                    label += " (cached)"
             else:
                 if mode == "sentry" and (now - tr.first_seen) >= sentry_grace:
                     color = COLOR_TARGET
-                    label = f"ID #{tr.track_id} | INTRUDER (UNVERIFIED)"
+                    label = f"ID #{tr.track_id} INTRUDER [P:{tr.person_conf:.2f}]"
                 else:
                     color = COLOR_UNKNOWN
-                    label = f"ID #{tr.track_id} | UNKNOWN"
+                    label = f"ID #{tr.track_id} Unknown [P:{tr.person_conf:.2f}]"
 
             cv2.rectangle(out, (x1, y1), (x2, y2), color, 2)
 

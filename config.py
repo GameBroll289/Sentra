@@ -35,6 +35,12 @@ META_HARD_LIMIT_BYTES = 16 * 1024 * 1024
 CAMERA_INDEX = 0
 YOLO_MODEL_NAME = "yolo11n.pt"
 YOLO_IMGSZ = 320
+YOLO_IMGSZ_OPTIONS = (320, 416, 480)
+WATCHLIST_PERSON_CONF = 0.50
+SENTRY_PERSON_CONF = 0.70
+MIN_PERSON_TRACK_FRAMES = 4
+MIN_PERSON_BOX_AREA_RATIO = 0.02
+
 INSIGHTFACE_MODEL_NAME = "buffalo_l"
 INSIGHTFACE_DET_SIZE = (320, 320)
 INSIGHTFACE_ALLOWED_MODULES = ("detection", "recognition", "landmark_3d_68")
@@ -48,7 +54,7 @@ ENROLL_MIN_FACE_PX = 120
 ENROLL_MIN_DET_SCORE = 0.70
 ENROLL_MIN_LUMA = 55.0
 ENROLL_MAX_LUMA = 215.0
-ENROLL_MIN_SHARPNESS = 80.0
+ENROLL_MIN_SHARPNESS = 10.0
 ENROLL_MAX_CENTER_SHIFT_PX = 12.0
 ENROLL_BURST_SECONDS = 1.2
 
@@ -60,6 +66,11 @@ DEFAULT_MESSAGE_TEMPLATE = (
 DEFAULT_CONFIG: dict[str, Any] = {
     "mode": "watchlist",  # "watchlist" | "sentry"
     "similarity_threshold": 0.50,
+    "watchlist_person_conf": WATCHLIST_PERSON_CONF,
+    "sentry_person_conf": SENTRY_PERSON_CONF,
+    "min_person_track_frames": MIN_PERSON_TRACK_FRAMES,
+    "min_person_box_area_ratio": MIN_PERSON_BOX_AREA_RATIO,
+    "yolo_imgsz": YOLO_IMGSZ,
     "hold_seconds": 10.0,
     "sentry_grace_seconds": 2.0,
     "preroll_seconds": 3.0,
@@ -169,6 +180,8 @@ class ConfigManager:
                 merged["recipients"] = []
             if merged.get("mode") not in ("watchlist", "sentry"):
                 merged["mode"] = "watchlist"
+            if merged.get("yolo_imgsz") not in YOLO_IMGSZ_OPTIONS:
+                merged["yolo_imgsz"] = YOLO_IMGSZ
 
             self._data = merged
             if not self._path.exists():

@@ -29,6 +29,12 @@ from config import (
     CAMERA_INDEX,
     ENROLL_MIN_SHARPNESS,
     KNOWN_FACES_DIR,
+    MIN_PERSON_BOX_AREA_RATIO,
+    MIN_PERSON_TRACK_FRAMES,
+    SENTRY_PERSON_CONF,
+    WATCHLIST_PERSON_CONF,
+    YOLO_IMGSZ,
+    YOLO_IMGSZ_OPTIONS,
     ConfigManager,
     ensure_directories,
     resolve_ffmpeg_exe,
@@ -506,6 +512,18 @@ class SentraApp:
             background=BG_PANEL,
             troughcolor=BG_INPUT,
         )
+        style.configure(
+            "TCombobox",
+            fieldbackground=BG_INPUT,
+            background=BG_CARD,
+            foreground=FG_TEXT,
+            arrowcolor=FG_TEXT,
+        )
+        style.map(
+            "TCombobox",
+            fieldbackground=[("readonly", BG_INPUT)],
+            foreground=[("readonly", FG_TEXT)],
+        )
 
     def _build_ui(self) -> None:
         # --- Top Header Bar ---
@@ -654,6 +672,22 @@ class SentraApp:
             cursor="hand2",
         )
         self.enroll_btn.pack(side="left", padx=(0, 8))
+
+        self.snap_angle_btn = tk.Button(
+            btn_frame,
+            text="Snap Current Angle",
+            command=self._on_snap_current_angle,
+            bg=COLOR_GREEN,
+            fg="#09150d",
+            activebackground="#16a34a",
+            activeforeground="#ffffff",
+            relief="flat",
+            padx=12,
+            pady=6,
+            font=("Segoe UI", 9, "bold"),
+            cursor="hand2",
+        )
+        # Hidden until a 1-Go FaceID scan is active
 
         self.cancel_scan_btn = tk.Button(
             btn_frame,
@@ -892,8 +926,25 @@ class SentraApp:
         ).pack(side="right")
 
     def _build_settings_tab(self) -> None:
-        wrapper = tk.Frame(self.tab_settings, bg=BG_PANEL, padx=22, pady=18)
-        wrapper.pack(fill="both", expand=True, pady=(8, 0))
+        outer = tk.Frame(self.tab_settings, bg=BG_PANEL)
+        outer.pack(fill="both", expand=True, pady=(8, 0))
+
+        canvas = tk.Canvas(outer, bg=BG_PANEL, highlightthickness=0, borderwidth=0)
+        v_scroll = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=v_scroll.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        v_scroll.pack(side="right", fill="y")
+
+        wrapper = tk.Frame(canvas, bg=BG_PANEL, padx=22, pady=16)
+        win_id = canvas.create_window((0, 0), window=wrapper, anchor="nw")
+        wrapper.bind(
+            "<Configure>",
+            lambda _e: canvas.configure(scrollregion=canvas.bbox("all")),
+        )
+        canvas.bind(
+            "<Configure>",
+            lambda e: canvas.itemconfigure(win_id, width=e.width),
+        )
 
         tk.Label(
             wrapper,
@@ -901,7 +952,7 @@ class SentraApp:
             bg=BG_PANEL,
             fg=FG_TEXT,
             font=("Segoe UI", 13, "bold"),
-        ).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 14))
+        ).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 12))
 
         # Default Alert Message
         tk.Label(
@@ -910,7 +961,7 @@ class SentraApp:
             bg=BG_PANEL,
             fg=FG_TEXT,
             font=("Segoe UI", 10, "bold"),
-        ).grid(row=1, column=0, sticky="w", pady=6)
+        ).grid(row=1, column=0, sticky="w", pady=5)
 
         self.default_msg_var = tk.StringVar()
         tk.Entry(
@@ -932,7 +983,7 @@ class SentraApp:
             bg=BG_PANEL,
             fg=FG_MUTED,
             font=("Segoe UI", 8),
-        ).grid(row=2, column=1, columnspan=2, sticky="w", padx=(14, 0), pady=(0, 10))
+        ).grid(row=2, column=1, columnspan=2, sticky="w", padx=(14, 0), pady=(0, 8))
 
         # Meta Permanent Access Token (masked)
         tk.Label(
@@ -941,7 +992,7 @@ class SentraApp:
             bg=BG_PANEL,
             fg=FG_TEXT,
             font=("Segoe UI", 10, "bold"),
-        ).grid(row=3, column=0, sticky="w", pady=6)
+        ).grid(row=3, column=0, sticky="w", pady=5)
 
         self.meta_token_var = tk.StringVar()
         self.meta_token_entry = tk.Entry(
@@ -979,7 +1030,7 @@ class SentraApp:
             bg=BG_PANEL,
             fg=FG_TEXT,
             font=("Segoe UI", 10, "bold"),
-        ).grid(row=4, column=0, sticky="w", pady=6)
+        ).grid(row=4, column=0, sticky="w", pady=5)
 
         self.meta_phone_id_var = tk.StringVar()
         tk.Entry(
@@ -995,62 +1046,106 @@ class SentraApp:
             font=("Segoe UI", 10),
         ).grid(row=4, column=1, sticky="w", padx=(14, 0), ipady=5)
 
-        # Similarity Threshold Slider (0.40 - 0.70)
+        # Sliders: ArcFace Threshold + Watchlist Person Conf + Sentry Person Conf
+        self.threshold_var = tk.DoubleVar(value=0.50)
+        self.threshold_readout_var = tk.StringVar(value="0.50")
+        self.watchlist_conf_var = tk.DoubleVar(value=WATCHLIST_PERSON_CONF)
+        self.watchlist_conf_readout_var = tk.StringVar(value=f"{WATCHLIST_PERSON_CONF:.2f}")
+        self.sentry_conf_var = tk.DoubleVar(value=SENTRY_PERSON_CONF)
+        self.sentry_conf_readout_var = tk.StringVar(value=f"{SENTRY_PERSON_CONF:.2f}")
+
+        slider_specs = [
+            ("ArcFace Similarity Threshold (0.40–0.70):", 0.40, 0.70, self.threshold_var, self.threshold_readout_var, 5),
+            ("Watchlist Person Confidence (0.30–0.90):", 0.30, 0.90, self.watchlist_conf_var, self.watchlist_conf_readout_var, 6),
+            ("Sentry Person Confidence (0.40–0.95):", 0.40, 0.95, self.sentry_conf_var, self.sentry_conf_readout_var, 7),
+        ]
+        for lbl, lo, hi, var, readout_var, r_idx in slider_specs:
+            tk.Label(
+                wrapper,
+                text=lbl,
+                bg=BG_PANEL,
+                fg=FG_TEXT,
+                font=("Segoe UI", 10, "bold"),
+            ).grid(row=r_idx, column=0, sticky="w", pady=6)
+
+            s_wrap = tk.Frame(wrapper, bg=BG_PANEL)
+            s_wrap.grid(row=r_idx, column=1, sticky="ew", padx=(14, 0), pady=6)
+
+            ttk.Scale(
+                s_wrap,
+                from_=lo,
+                to=hi,
+                orient="horizontal",
+                variable=var,
+                command=lambda val, rv=readout_var: rv.set(f"{float(val):.2f}"),
+            ).pack(side="left", fill="x", expand=True)
+
+            tk.Label(
+                s_wrap,
+                textvariable=readout_var,
+                bg=BG_CARD,
+                fg=FG_TEXT,
+                font=("Consolas", 10, "bold"),
+                width=6,
+                pady=3,
+            ).pack(side="left", padx=(10, 0))
+
+        # YOLO Input Size Dropdown
         tk.Label(
             wrapper,
-            text="ArcFace Similarity Threshold (0.40–0.70):",
+            text="YOLO Input Size (imgsz):",
             bg=BG_PANEL,
             fg=FG_TEXT,
             font=("Segoe UI", 10, "bold"),
-        ).grid(row=5, column=0, sticky="w", pady=(14, 6))
+        ).grid(row=8, column=0, sticky="w", pady=6)
 
-        self.threshold_var = tk.DoubleVar(value=0.50)
-        self.threshold_readout_var = tk.StringVar(value="0.50")
+        yolo_wrap = tk.Frame(wrapper, bg=BG_PANEL)
+        yolo_wrap.grid(row=8, column=1, columnspan=2, sticky="w", padx=(14, 0), pady=6)
 
-        slider_wrap = tk.Frame(wrapper, bg=BG_PANEL)
-        slider_wrap.grid(row=5, column=1, sticky="ew", padx=(14, 0), pady=(14, 6))
-
-        ttk.Scale(
-            slider_wrap,
-            from_=0.40,
-            to=0.70,
-            orient="horizontal",
-            variable=self.threshold_var,
-            command=lambda val: self.threshold_readout_var.set(f"{float(val):.2f}"),
-        ).pack(side="left", fill="x", expand=True)
+        self.yolo_imgsz_var = tk.StringVar(value=str(YOLO_IMGSZ))
+        ttk.Combobox(
+            yolo_wrap,
+            textvariable=self.yolo_imgsz_var,
+            values=[str(v) for v in YOLO_IMGSZ_OPTIONS],
+            state="readonly",
+            width=8,
+            font=("Segoe UI", 10),
+        ).pack(side="left")
 
         tk.Label(
-            slider_wrap,
-            textvariable=self.threshold_readout_var,
-            bg=BG_CARD,
-            fg=FG_TEXT,
-            font=("Consolas", 10, "bold"),
-            width=6,
-            pady=3,
+            yolo_wrap,
+            text="416 improves curtain rejection at slightly higher CPU cost",
+            bg=BG_PANEL,
+            fg=FG_MUTED,
+            font=("Segoe UI", 8),
         ).pack(side="left", padx=(10, 0))
 
-        # Numeric timing & enrollment quality settings
-        timing_specs = [
-            ("Non-Detection Hold Timer (seconds):", "hold_var", 6),
-            ("Sentry Grace Window (seconds):", "grace_var", 7),
-            ("Pre-Roll Buffer (seconds):", "preroll_var", 8),
-            ("Max Clip Length / Chunk (seconds):", "max_clip_var", 9),
-            ("Enroll Min Sharpness (Laplacian var):", "min_sharpness_var", 10),
+        # Numeric detection, timing & enrollment quality settings
+        numeric_specs = [
+            ("Min Person Track Frames (1–15):", "min_track_frames_var", 9),
+            ("Min Person Box Area (% of frame, 0.5–15.0):", "min_box_area_pct_var", 10),
+            ("Non-Detection Hold Timer (seconds):", "hold_var", 11),
+            ("Sentry Grace Window (seconds):", "grace_var", 12),
+            ("Pre-Roll Buffer (seconds):", "preroll_var", 13),
+            ("Max Clip Length / Chunk (seconds):", "max_clip_var", 14),
+            ("Enroll Min Sharpness (0–100, 0=off):", "min_sharpness_var", 15),
         ]
+        self.min_track_frames_var = tk.StringVar()
+        self.min_box_area_pct_var = tk.StringVar()
         self.hold_var = tk.StringVar()
         self.grace_var = tk.StringVar()
         self.preroll_var = tk.StringVar()
         self.max_clip_var = tk.StringVar()
         self.min_sharpness_var = tk.StringVar()
 
-        for label_txt, attr_name, row_idx in timing_specs:
+        for label_txt, attr_name, row_idx in numeric_specs:
             tk.Label(
                 wrapper,
                 text=label_txt,
                 bg=BG_PANEL,
                 fg=FG_TEXT,
                 font=("Segoe UI", 10, "bold"),
-            ).grid(row=row_idx, column=0, sticky="w", pady=6)
+            ).grid(row=row_idx, column=0, sticky="w", pady=5)
 
             tk.Entry(
                 wrapper,
@@ -1078,7 +1173,7 @@ class SentraApp:
             pady=8,
             font=("Segoe UI", 10, "bold"),
             cursor="hand2",
-        ).grid(row=11, column=1, sticky="w", padx=(14, 0), pady=(18, 0))
+        ).grid(row=16, column=1, sticky="w", padx=(14, 0), pady=(16, 8))
 
         wrapper.columnconfigure(1, weight=1)
 
@@ -1137,13 +1232,13 @@ class SentraApp:
     # Background Capture & Inference Loops
     # ------------------------------------------------------------------
     def _open_webcam(self) -> Optional[cv2.VideoCapture]:
-        # Prefer DirectShow on Windows for faster camera open/release
+        # Prefer DirectShow on Windows for faster camera open/release; request 1280x720
         backends = [cv2.CAP_DSHOW, cv2.CAP_ANY] if sys.platform.startswith("win") else [cv2.CAP_ANY]
         for backend in backends:
             cap = cv2.VideoCapture(CAMERA_INDEX, backend)
             if cap is not None and cap.isOpened():
-                cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
                 return cap
             if cap is not None:
                 cap.release()
@@ -1157,7 +1252,16 @@ class SentraApp:
 
         self._cap = cap
         self._camera_ready = True
-        self.log_async(f"Webcam index {CAMERA_INDEX} opened successfully.")
+        actual_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+        actual_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+        if actual_w > 0 and actual_h > 0:
+            msg = f"Webcam index {CAMERA_INDEX} opened at {actual_w}x{actual_h}."
+            print(msg, flush=True)
+            self.log_async(msg)
+        else:
+            self.log_async(f"Webcam index {CAMERA_INDEX} opened successfully.")
+
+        logged_frame_res = actual_w > 0 and actual_h > 0
 
         fps_count = 0
         fps_window_start = time.monotonic()
@@ -1167,6 +1271,13 @@ class SentraApp:
             if not ok or frame is None:
                 time.sleep(0.03)
                 continue
+
+            if not logged_frame_res:
+                fh, fw = frame.shape[:2]
+                msg = f"Webcam index {CAMERA_INDEX} opened at {fw}x{fh}."
+                print(msg, flush=True)
+                self.log_async(msg)
+                logged_frame_res = True
 
             fps_count += 1
             now = time.monotonic()
@@ -1258,11 +1369,15 @@ class SentraApp:
             self.mode_badge_var.set("MODE: SENTRY")
             self.mode_badge_lbl.configure(bg=COLOR_ORANGE, fg="#111111")
 
-        # Update Cancel Scan button visibility
+        # Update Snap Current Angle & Cancel Scan button visibility during enrollment
         if self.tracker.is_enrolling:
+            if not self.snap_angle_btn.winfo_ismapped():
+                self.snap_angle_btn.pack(side="left", padx=(0, 8), after=self.enroll_btn)
             if not self.cancel_scan_btn.winfo_ismapped():
-                self.cancel_scan_btn.pack(side="left", padx=(0, 8), after=self.enroll_btn)
+                self.cancel_scan_btn.pack(side="left", padx=(0, 8), after=self.snap_angle_btn)
         else:
+            if self.snap_angle_btn.winfo_ismapped():
+                self.snap_angle_btn.pack_forget()
             if self.cancel_scan_btn.winfo_ismapped():
                 self.cancel_scan_btn.pack_forget()
 
@@ -1490,6 +1605,12 @@ class SentraApp:
             self.recorder.set_paused(False)
             self.log_async(f"FaceID enrollment cancelled for '{person_name}' — nothing saved.")
 
+    def _on_snap_current_angle(self) -> None:
+        if not self.tracker.is_enrolling:
+            return
+        self.tracker.snap_current_enrollment_angle()
+        self.log_async("Manual snap requested for current FaceID angle.")
+
     def _on_cancel_faceid_enroll(self) -> None:
         if self._active_review_dialog is not None:
             try:
@@ -1642,6 +1763,22 @@ class SentraApp:
         self.threshold_var.set(thresh)
         self.threshold_readout_var.set(f"{thresh:.2f}")
 
+        w_conf = float(snap.get("watchlist_person_conf", WATCHLIST_PERSON_CONF))
+        self.watchlist_conf_var.set(w_conf)
+        self.watchlist_conf_readout_var.set(f"{w_conf:.2f}")
+
+        s_conf = float(snap.get("sentry_person_conf", SENTRY_PERSON_CONF))
+        self.sentry_conf_var.set(s_conf)
+        self.sentry_conf_readout_var.set(f"{s_conf:.2f}")
+
+        imgsz = int(snap.get("yolo_imgsz", YOLO_IMGSZ))
+        if imgsz not in YOLO_IMGSZ_OPTIONS:
+            imgsz = YOLO_IMGSZ
+        self.yolo_imgsz_var.set(str(imgsz))
+
+        self.min_track_frames_var.set(str(int(snap.get("min_person_track_frames", MIN_PERSON_TRACK_FRAMES))))
+        area_pct = float(snap.get("min_person_box_area_ratio", MIN_PERSON_BOX_AREA_RATIO)) * 100.0
+        self.min_box_area_pct_var.set(f"{area_pct:.1f}")
         self.hold_var.set(str(snap.get("hold_seconds", 10.0)))
         self.grace_var.set(str(snap.get("sentry_grace_seconds", 2.0)))
         self.preroll_var.set(str(snap.get("preroll_seconds", 3.0)))
@@ -1651,15 +1788,22 @@ class SentraApp:
     def _on_save_settings(self) -> None:
         try:
             threshold = max(0.40, min(0.70, round(float(self.threshold_var.get()), 2)))
+            watchlist_conf = max(0.30, min(0.90, round(float(self.watchlist_conf_var.get()), 2)))
+            sentry_conf = max(0.40, min(0.95, round(float(self.sentry_conf_var.get()), 2)))
+            yolo_imgsz = int(self.yolo_imgsz_var.get())
+            if yolo_imgsz not in YOLO_IMGSZ_OPTIONS:
+                yolo_imgsz = YOLO_IMGSZ
+            min_track_frames = max(1, min(15, int(float(self.min_track_frames_var.get()))))
+            min_box_area_pct = max(0.5, min(15.0, float(self.min_box_area_pct_var.get())))
             hold_secs = max(1.0, float(self.hold_var.get()))
             grace_secs = max(0.2, float(self.grace_var.get()))
             preroll_secs = max(0.0, float(self.preroll_var.get()))
             max_clip_secs = max(10.0, float(self.max_clip_var.get()))
-            min_sharpness = max(10.0, float(self.min_sharpness_var.get()))
+            min_sharpness = max(0.0, min(100.0, float(self.min_sharpness_var.get())))
         except ValueError:
             messagebox.showerror(
                 "Invalid Input",
-                "Timing and sharpness controls must be valid numbers.",
+                "Detection, timing, and sharpness controls must be valid numbers.",
                 parent=self.root,
             )
             return
@@ -1678,6 +1822,11 @@ class SentraApp:
             meta_access_token=self.meta_token_var.get().strip(),
             meta_phone_number_id=self.meta_phone_id_var.get().strip(),
             similarity_threshold=threshold,
+            watchlist_person_conf=watchlist_conf,
+            sentry_person_conf=sentry_conf,
+            yolo_imgsz=yolo_imgsz,
+            min_person_track_frames=min_track_frames,
+            min_person_box_area_ratio=round(min_box_area_pct / 100.0, 4),
             hold_seconds=hold_secs,
             sentry_grace_seconds=grace_secs,
             preroll_seconds=preroll_secs,
@@ -1685,10 +1834,15 @@ class SentraApp:
             enroll_min_sharpness=min_sharpness,
         )
         self.threshold_readout_var.set(f"{threshold:.2f}")
+        self.watchlist_conf_readout_var.set(f"{watchlist_conf:.2f}")
+        self.sentry_conf_readout_var.set(f"{sentry_conf:.2f}")
+        self.min_track_frames_var.set(str(min_track_frames))
+        self.min_box_area_pct_var.set(f"{min_box_area_pct:.1f}")
+        self.min_sharpness_var.set(f"{min_sharpness:.1f}")
         self.log_async(
-            f"Settings saved (threshold={threshold:.2f}, hold={hold_secs:.1f}s, "
-            f"grace={grace_secs:.1f}s, preroll={preroll_secs:.1f}s, "
-            f"max_clip={max_clip_secs:.0f}s, min_sharpness={min_sharpness:.0f})."
+            f"Settings saved (sim={threshold:.2f}, watchlist_conf={watchlist_conf:.2f}, "
+            f"sentry_conf={sentry_conf:.2f}, imgsz={yolo_imgsz}, min_frames={min_track_frames}, "
+            f"min_area={min_box_area_pct:.1f}%, min_sharp={min_sharpness:.1f})."
         )
         messagebox.showinfo("Settings Saved", "Configuration saved to sentra_config.json.", parent=self.root)
 
