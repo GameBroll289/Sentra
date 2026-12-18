@@ -1,0 +1,8 @@
+sentra_config.json
+known_faces/
+recordings/
+*.pt
+*.onnx
+__pycache__/
+*.pyc
+.env

@@ -1,0 +1,1426 @@
+"""
+app.py — Thread-safe Tkinter GUI for Sentra.
+
+"Sentra — Identity-Aware Surveillance & Intruder Tracking System"
+Coordinates dedicated background threads for webcam capture, two-stage AI inference,
+2-second known_faces/ folder sync, FFmpeg H.264 MP4 encoding, and Meta WhatsApp
+Cloud API v25.0 dispatch. All Tkinter widget updates go through root.after(0, ...).
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import sys
+import threading
+import time
+import tkinter as tk
+from datetime import datetime
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
+from typing import Any, Optional
+
+import cv2
+import numpy as np
+from PIL import Image, ImageTk
+
+from config import (
+    APP_TITLE,
+    CAMERA_INDEX,
+    KNOWN_FACES_DIR,
+    ConfigManager,
+    ensure_directories,
+    resolve_ffmpeg_exe,
+    sanitize_person_name,
+    sanitize_phone_display,
+)
+from database import FaceDatabase
+from notifier import WhatsAppNotifier
+from recorder import ClipRecorder
+from tracker import TwoStageTracker
+
+# Dark modern palette
+BG_ROOT = "#0f141c"
+BG_PANEL = "#171f2b"
+BG_CARD = "#1e2838"
+BG_INPUT = "#111822"
+BORDER_COLOR = "#2c394e"
+FG_TEXT = "#edf2f7"
+FG_MUTED = "#94a3b8"
+ACCENT_BLUE = "#3b82f6"
+ACCENT_BLUE_HOVER = "#2563eb"
+COLOR_GREEN = "#22c55e"
+COLOR_YELLOW = "#eab308"
+COLOR_RED = "#ef4444"
+COLOR_ORANGE = "#f97316"
+
+PHONE_VALIDATE_RE = re.compile(r"^\+\d{7,15}$")
+
+
+class EnrollPersonDialog(tk.Toplevel):
+    """Modal dark-themed dialog prompting for Person Name and Optional Custom Message."""
+
+    def __init__(self, parent: tk.Tk, title: str, default_msg_hint: str) -> None:
+        super().__init__(parent)
+        self.title(title)
+        self.configure(bg=BG_PANEL)
+        self.resizable(False, False)
+        self.transient(parent)
+        self.grab_set()
+
+        self.result: Optional[tuple[str, str]] = None
+
+        container = tk.Frame(self, bg=BG_PANEL, padx=18, pady=16)
+        container.pack(fill="both", expand=True)
+
+        tk.Label(
+            container,
+            text="Person Name (used for known_faces/<Name>):",
+            bg=BG_PANEL,
+            fg=FG_TEXT,
+            font=("Segoe UI", 10, "bold"),
+        ).pack(anchor="w")
+
+        self.name_var = tk.StringVar()
+        self.name_entry = tk.Entry(
+            container,
+            textvariable=self.name_var,
+            width=44,
+            bg=BG_INPUT,
+            fg=FG_TEXT,
+            insertbackground=FG_TEXT,
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=BORDER_COLOR,
+            highlightcolor=ACCENT_BLUE,
+            font=("Segoe UI", 10),
+        )
+        self.name_entry.pack(fill="x", pady=(6, 12), ipady=5)
+
+        tk.Label(
+            container,
+            text="Optional Custom Alert Message (leave blank for global default):",
+            bg=BG_PANEL,
+            fg=FG_TEXT,
+            font=("Segoe UI", 10, "bold"),
+        ).pack(anchor="w")
+
+        tk.Label(
+            container,
+            text="Placeholders: {name}, {time}, {confidence}, {mode}, {duration}",
+            bg=BG_PANEL,
+            fg=FG_MUTED,
+            font=("Segoe UI", 8),
+        ).pack(anchor="w", pady=(2, 4))
+
+        self.msg_var = tk.StringVar()
+        self.msg_entry = tk.Entry(
+            container,
+            textvariable=self.msg_var,
+            width=44,
+            bg=BG_INPUT,
+            fg=FG_TEXT,
+            insertbackground=FG_TEXT,
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=BORDER_COLOR,
+            highlightcolor=ACCENT_BLUE,
+            font=("Segoe UI", 10),
+        )
+        self.msg_entry.pack(fill="x", pady=(0, 6), ipady=5)
+
+        tk.Label(
+            container,
+            text=f"Global default: {default_msg_hint[:72]}...",
+            bg=BG_PANEL,
+            fg=FG_MUTED,
+            font=("Segoe UI", 8),
+        ).pack(anchor="w", pady=(0, 14))
+
+        btn_row = tk.Frame(container, bg=BG_PANEL)
+        btn_row.pack(fill="x")
+
+        tk.Button(
+            btn_row,
+            text="Cancel",
+            command=self._on_cancel,
+            bg=BG_CARD,
+            fg=FG_TEXT,
+            activebackground=BORDER_COLOR,
+            activeforeground=FG_TEXT,
+            relief="flat",
+            padx=14,
+            pady=6,
+            cursor="hand2",
+        ).pack(side="right", padx=(8, 0))
+
+        tk.Button(
+            btn_row,
+            text="Continue",
+            command=self._on_confirm,
+            bg=ACCENT_BLUE,
+            fg="#ffffff",
+            activebackground=ACCENT_BLUE_HOVER,
+            activeforeground="#ffffff",
+            relief="flat",
+            padx=16,
+            pady=6,
+            font=("Segoe UI", 9, "bold"),
+            cursor="hand2",
+        ).pack(side="right")
+
+        self.bind("<Return>", lambda _e: self._on_confirm())
+        self.bind("<Escape>", lambda _e: self._on_cancel())
+
+        self.update_idletasks()
+        px = parent.winfo_rootx() + (parent.winfo_width() - self.winfo_width()) // 2
+        py = parent.winfo_rooty() + (parent.winfo_height() - self.winfo_height()) // 2
+        self.geometry(f"+{max(0, px)}+{max(0, py)}")
+        self.name_entry.focus_set()
+
+    def _on_confirm(self) -> None:
+        sanitized = sanitize_person_name(self.name_var.get())
+        if not sanitized:
+            messagebox.showwarning(
+                "Invalid Name",
+                "Please enter a valid person name (letters, numbers, or spaces).",
+                parent=self,
+            )
+            return
+        self.result = (sanitized, self.msg_var.get().strip())
+        self.destroy()
+
+    def _on_cancel(self) -> None:
+        self.result = None
+        self.destroy()
+
+
+class SentraApp:
+    """Main Tkinter desktop application for Sentra."""
+
+    def __init__(self, root: tk.Tk) -> None:
+        self.root = root
+        self.root.title(APP_TITLE)
+        self.root.geometry("1220x820")
+        self.root.minsize(1020, 700)
+        self.root.configure(bg=BG_ROOT)
+
+        ensure_directories()
+        self.config = ConfigManager()
+
+        # Thread synchronization primitives
+        self._stop_event = threading.Event()
+        self._monitoring_event = threading.Event()
+        self._monitoring_event.set()
+        self._frame_lock = threading.Lock()
+        self._display_lock = threading.Lock()
+        self._latest_raw_frame: Optional[np.ndarray] = None
+        self._latest_display_frame: Optional[np.ndarray] = None
+        self._cap: Optional[cv2.VideoCapture] = None
+        self._camera_ready: bool = False
+        self._photo_image: Optional[ImageTk.PhotoImage] = None
+
+        # Core backend services
+        self.database = FaceDatabase(
+            config=self.config,
+            log_callback=self.log_async,
+            sync_callback=self._on_database_synced,
+        )
+        self.notifier = WhatsAppNotifier(
+            config=self.config,
+            log_callback=self.log_async,
+        )
+        self.recorder = ClipRecorder(
+            config=self.config,
+            notifier=self.notifier,
+            log_callback=self.log_async,
+        )
+        self.tracker = TwoStageTracker(
+            config=self.config,
+            database=self.database,
+            log_callback=self.log_async,
+        )
+
+        self._configure_styles()
+        self._build_ui()
+        self._load_settings_into_ui()
+        self._refresh_recipients_tree()
+
+        # Startup environment diagnostics (FFmpeg & webcam index 0)
+        self._run_startup_check()
+
+        # Start background subsystems
+        self.notifier.start()
+        self.recorder.start()
+        self.database.start_auto_sync()
+
+        self._capture_thread = threading.Thread(
+            target=self._camera_capture_loop,
+            name="Sentra-CameraCapture",
+            daemon=True,
+        )
+        self._inference_thread = threading.Thread(
+            target=self._inference_loop,
+            name="Sentra-InferenceTracker",
+            daemon=True,
+        )
+        self._capture_thread.start()
+        self._inference_thread.start()
+
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.root.after(33, self._ui_refresh_tick)
+
+    # ------------------------------------------------------------------
+    # Theme & UI Construction
+    # ------------------------------------------------------------------
+    def _configure_styles(self) -> None:
+        style = ttk.Style(self.root)
+        style.theme_use("clam")
+
+        style.configure(".", background=BG_ROOT, foreground=FG_TEXT, font=("Segoe UI", 10))
+        style.configure("TFrame", background=BG_ROOT)
+        style.configure("Panel.TFrame", background=BG_PANEL)
+        style.configure("Card.TFrame", background=BG_CARD)
+
+        style.configure("TNotebook", background=BG_ROOT, borderwidth=0)
+        style.configure(
+            "TNotebook.Tab",
+            background=BG_PANEL,
+            foreground=FG_MUTED,
+            padding=(18, 9),
+            font=("Segoe UI", 10, "bold"),
+            borderwidth=0,
+        )
+        style.map(
+            "TNotebook.Tab",
+            background=[("selected", BG_CARD), ("active", BG_CARD)],
+            foreground=[("selected", FG_TEXT), ("active", FG_TEXT)],
+        )
+
+        style.configure(
+            "TRadiobutton",
+            background=BG_CARD,
+            foreground=FG_TEXT,
+            font=("Segoe UI", 10, "bold"),
+            indicatorcolor=BG_INPUT,
+        )
+        style.map(
+            "TRadiobutton",
+            background=[("active", BG_CARD)],
+            indicatorcolor=[("selected", ACCENT_BLUE)],
+        )
+
+        style.configure(
+            "Treeview",
+            background=BG_INPUT,
+            fieldbackground=BG_INPUT,
+            foreground=FG_TEXT,
+            rowheight=28,
+            borderwidth=0,
+            font=("Segoe UI", 10),
+        )
+        style.configure(
+            "Treeview.Heading",
+            background=BG_CARD,
+            foreground=FG_TEXT,
+            font=("Segoe UI", 10, "bold"),
+            relief="flat",
+        )
+        style.map("Treeview", background=[("selected", ACCENT_BLUE)])
+
+        style.configure(
+            "Horizontal.TScale",
+            background=BG_PANEL,
+            troughcolor=BG_INPUT,
+        )
+
+    def _build_ui(self) -> None:
+        # --- Top Header Bar ---
+        header = tk.Frame(self.root, bg=BG_PANEL, height=58, padx=16, pady=10)
+        header.pack(fill="x", side="top")
+        header.pack_propagate(False)
+
+        title_wrap = tk.Frame(header, bg=BG_PANEL)
+        title_wrap.pack(side="left", fill="y")
+
+        tk.Label(
+            title_wrap,
+            text="SENTRA",
+            bg=BG_PANEL,
+            fg=FG_TEXT,
+            font=("Segoe UI", 16, "bold"),
+        ).pack(side="left")
+
+        tk.Label(
+            title_wrap,
+            text="  |  Identity-Aware Surveillance",
+            bg=BG_PANEL,
+            fg=FG_MUTED,
+            font=("Segoe UI", 10),
+        ).pack(side="left", pady=(3, 0))
+
+        badges_wrap = tk.Frame(header, bg=BG_PANEL)
+        badges_wrap.pack(side="right", fill="y")
+
+        self.rec_badge_var = tk.StringVar(value="IDLE")
+        self.rec_badge_lbl = tk.Label(
+            badges_wrap,
+            textvariable=self.rec_badge_var,
+            bg=BG_CARD,
+            fg=FG_MUTED,
+            font=("Consolas", 10, "bold"),
+            padx=12,
+            pady=4,
+        )
+        self.rec_badge_lbl.pack(side="right", padx=(8, 0))
+
+        self.identity_badge_var = tk.StringVar(value="Identities: 0 (0 embeddings)")
+        self.identity_badge_lbl = tk.Label(
+            badges_wrap,
+            textvariable=self.identity_badge_var,
+            bg=BG_CARD,
+            fg=FG_TEXT,
+            font=("Segoe UI", 9, "bold"),
+            padx=12,
+            pady=4,
+        )
+        self.identity_badge_lbl.pack(side="right", padx=(8, 0))
+
+        self.mode_badge_var = tk.StringVar(value="MODE: WATCHLIST")
+        self.mode_badge_lbl = tk.Label(
+            badges_wrap,
+            textvariable=self.mode_badge_var,
+            bg=ACCENT_BLUE,
+            fg="#ffffff",
+            font=("Segoe UI", 9, "bold"),
+            padx=12,
+            pady=4,
+        )
+        self.mode_badge_lbl.pack(side="right")
+
+        # --- Main Notebook Tabs ---
+        self.notebook = ttk.Notebook(self.root)
+        self.notebook.pack(fill="both", expand=True, padx=12, pady=(8, 12))
+
+        self.tab_monitor = ttk.Frame(self.notebook, style="TFrame")
+        self.tab_recipients = ttk.Frame(self.notebook, style="TFrame")
+        self.tab_settings = ttk.Frame(self.notebook, style="TFrame")
+
+        self.notebook.add(self.tab_monitor, text="  Live Monitor  ")
+        self.notebook.add(self.tab_recipients, text="  Alert Recipients  ")
+        self.notebook.add(self.tab_settings, text="  Settings  ")
+
+        self._build_monitor_tab()
+        self._build_recipients_tab()
+        self._build_settings_tab()
+
+    def _build_monitor_tab(self) -> None:
+        # Top control bar (mode switcher + face enrollment buttons)
+        ctrl_bar = tk.Frame(self.tab_monitor, bg=BG_CARD, padx=12, pady=10)
+        ctrl_bar.pack(fill="x", pady=(8, 8))
+
+        mode_frame = tk.Frame(ctrl_bar, bg=BG_CARD)
+        mode_frame.pack(side="left")
+
+        tk.Label(
+            mode_frame,
+            text="Operating Mode:",
+            bg=BG_CARD,
+            fg=FG_MUTED,
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side="left", padx=(0, 8))
+
+        self.mode_var = tk.StringVar(value=str(self.config.get("mode", "watchlist")))
+        ttk.Radiobutton(
+            mode_frame,
+            text="Watchlist (Record Targets)",
+            variable=self.mode_var,
+            value="watchlist",
+            command=self._on_mode_changed,
+        ).pack(side="left", padx=(0, 12))
+
+        ttk.Radiobutton(
+            mode_frame,
+            text="Sentry (Record Everyone Else)",
+            variable=self.mode_var,
+            value="sentry",
+            command=self._on_mode_changed,
+        ).pack(side="left")
+
+        btn_frame = tk.Frame(ctrl_bar, bg=BG_CARD)
+        btn_frame.pack(side="right")
+
+        self.toggle_monitor_btn = tk.Button(
+            btn_frame,
+            text="Stop Monitoring",
+            command=self._on_toggle_monitoring,
+            bg=COLOR_RED,
+            fg="#ffffff",
+            activebackground="#dc2626",
+            activeforeground="#ffffff",
+            relief="flat",
+            padx=12,
+            pady=6,
+            font=("Segoe UI", 9, "bold"),
+            cursor="hand2",
+        )
+        self.toggle_monitor_btn.pack(side="left", padx=(0, 8))
+
+        self.enroll_btn = tk.Button(
+            btn_frame,
+            text="Enroll Face (1-Go FaceID Scan)",
+            command=self._on_start_faceid_enroll,
+            bg=ACCENT_BLUE,
+            fg="#ffffff",
+            activebackground=ACCENT_BLUE_HOVER,
+            activeforeground="#ffffff",
+            relief="flat",
+            padx=12,
+            pady=6,
+            font=("Segoe UI", 9, "bold"),
+            cursor="hand2",
+        )
+        self.enroll_btn.pack(side="left", padx=(0, 8))
+
+        self.cancel_scan_btn = tk.Button(
+            btn_frame,
+            text="Cancel Scan",
+            command=self._on_cancel_faceid_enroll,
+            bg=COLOR_RED,
+            fg="#ffffff",
+            activebackground="#dc2626",
+            activeforeground="#ffffff",
+            relief="flat",
+            padx=12,
+            pady=6,
+            font=("Segoe UI", 9, "bold"),
+            cursor="hand2",
+        )
+        # Hidden until a 1-Go FaceID scan is active
+
+        self.enroll_file_btn = tk.Button(
+            btn_frame,
+            text="+ Enroll from Image File",
+            command=self._on_enroll_from_file,
+            bg=BG_PANEL,
+            fg=FG_TEXT,
+            activebackground=BORDER_COLOR,
+            activeforeground=FG_TEXT,
+            relief="flat",
+            padx=12,
+            pady=6,
+            font=("Segoe UI", 9),
+            cursor="hand2",
+        )
+        self.enroll_file_btn.pack(side="left", padx=(0, 8))
+
+        self.open_faces_btn = tk.Button(
+            btn_frame,
+            text="Open Faces Folder",
+            command=self._on_open_faces_folder,
+            bg=BG_PANEL,
+            fg=FG_TEXT,
+            activebackground=BORDER_COLOR,
+            activeforeground=FG_TEXT,
+            relief="flat",
+            padx=12,
+            pady=6,
+            font=("Segoe UI", 9),
+            cursor="hand2",
+        )
+        self.open_faces_btn.pack(side="left")
+
+        # Main split: Video feed (top/expand) + Live Event Log (bottom)
+        split = tk.PanedWindow(
+            self.tab_monitor,
+            orient="vertical",
+            bg=BG_ROOT,
+            sashwidth=6,
+            sashrelief="flat",
+        )
+        split.pack(fill="both", expand=True)
+
+        video_card = tk.Frame(split, bg="#070a0f", highlightthickness=1, highlightbackground=BORDER_COLOR)
+        self.video_label = tk.Label(
+            video_card,
+            text="Initializing Webcam (index 0) & CPU AI Models (YOLO11n + InsightFace buffalo_l)...",
+            bg="#070a0f",
+            fg=FG_MUTED,
+            font=("Segoe UI", 11),
+        )
+        self.video_label.pack(fill="both", expand=True)
+        split.add(video_card, minsize=380, stretch="always")
+
+        log_card = tk.Frame(split, bg=BG_PANEL, padx=10, pady=8)
+        tk.Label(
+            log_card,
+            text="Live System & Surveillance Event Log",
+            bg=BG_PANEL,
+            fg=FG_MUTED,
+            font=("Segoe UI", 9, "bold"),
+        ).pack(anchor="w", pady=(0, 4))
+
+        log_inner = tk.Frame(log_card, bg=BG_INPUT)
+        log_inner.pack(fill="both", expand=True)
+
+        self.log_text = tk.Text(
+            log_inner,
+            height=9,
+            bg=BG_INPUT,
+            fg="#cbd5e1",
+            font=("Consolas", 9),
+            relief="flat",
+            state="disabled",
+            wrap="word",
+        )
+        log_scroll = ttk.Scrollbar(log_inner, orient="vertical", command=self.log_text.yview)
+        self.log_text.configure(yscrollcommand=log_scroll.set)
+        self.log_text.pack(side="left", fill="both", expand=True, padx=6, pady=4)
+        log_scroll.pack(side="right", fill="y")
+        split.add(log_card, minsize=150, stretch="never")
+
+    def _build_recipients_tab(self) -> None:
+        wrapper = tk.Frame(self.tab_recipients, bg=BG_PANEL, padx=18, pady=16)
+        wrapper.pack(fill="both", expand=True, pady=(8, 0))
+
+        tk.Label(
+            wrapper,
+            text="WhatsApp Alert Recipients (Meta Cloud API v25.0)",
+            bg=BG_PANEL,
+            fg=FG_TEXT,
+            font=("Segoe UI", 13, "bold"),
+        ).pack(anchor="w")
+        tk.Label(
+            wrapper,
+            text="Use international +CountryCode format (e.g. +923001234567). "
+            "All enabled numbers receive finalized H.264 MP4 alerts.",
+            bg=BG_PANEL,
+            fg=FG_MUTED,
+            font=("Segoe UI", 9),
+        ).pack(anchor="w", pady=(2, 14))
+
+        # Add recipient bar
+        add_bar = tk.Frame(wrapper, bg=BG_CARD, padx=12, pady=10)
+        add_bar.pack(fill="x", pady=(0, 12))
+
+        tk.Label(add_bar, text="Phone (+CountryCode):", bg=BG_CARD, fg=FG_TEXT).pack(side="left")
+        self.new_phone_var = tk.StringVar()
+        tk.Entry(
+            add_bar,
+            textvariable=self.new_phone_var,
+            width=22,
+            bg=BG_INPUT,
+            fg=FG_TEXT,
+            insertbackground=FG_TEXT,
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=BORDER_COLOR,
+            font=("Segoe UI", 10),
+        ).pack(side="left", padx=(8, 16), ipady=4)
+
+        tk.Label(add_bar, text="Label (optional):", bg=BG_CARD, fg=FG_TEXT).pack(side="left")
+        self.new_label_var = tk.StringVar()
+        tk.Entry(
+            add_bar,
+            textvariable=self.new_label_var,
+            width=22,
+            bg=BG_INPUT,
+            fg=FG_TEXT,
+            insertbackground=FG_TEXT,
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=BORDER_COLOR,
+            font=("Segoe UI", 10),
+        ).pack(side="left", padx=(8, 16), ipady=4)
+
+        tk.Button(
+            add_bar,
+            text="+ Add Recipient",
+            command=self._on_add_recipient,
+            bg=ACCENT_BLUE,
+            fg="#ffffff",
+            activebackground=ACCENT_BLUE_HOVER,
+            activeforeground="#ffffff",
+            relief="flat",
+            padx=14,
+            pady=5,
+            font=("Segoe UI", 9, "bold"),
+            cursor="hand2",
+        ).pack(side="left")
+
+        # Recipients list
+        tree_frame = tk.Frame(wrapper, bg=BG_INPUT)
+        tree_frame.pack(fill="both", expand=True)
+
+        cols = ("label", "phone", "status")
+        self.recipients_tree = ttk.Treeview(
+            tree_frame,
+            columns=cols,
+            show="headings",
+            selectmode="browse",
+        )
+        self.recipients_tree.heading("label", text="Label")
+        self.recipients_tree.heading("phone", text="WhatsApp Number")
+        self.recipients_tree.heading("status", text="Status")
+        self.recipients_tree.column("label", width=240)
+        self.recipients_tree.column("phone", width=240)
+        self.recipients_tree.column("status", width=140)
+
+        rec_scroll = ttk.Scrollbar(tree_frame, orient="vertical", command=self.recipients_tree.yview)
+        self.recipients_tree.configure(yscrollcommand=rec_scroll.set)
+        self.recipients_tree.pack(side="left", fill="both", expand=True)
+        rec_scroll.pack(side="right", fill="y")
+
+        # Action bar
+        actions = tk.Frame(wrapper, bg=BG_PANEL, pady=12)
+        actions.pack(fill="x")
+
+        tk.Button(
+            actions,
+            text="Enable / Disable Selected",
+            command=self._on_toggle_recipient,
+            bg=BG_CARD,
+            fg=FG_TEXT,
+            activebackground=BORDER_COLOR,
+            activeforeground=FG_TEXT,
+            relief="flat",
+            padx=14,
+            pady=7,
+            cursor="hand2",
+        ).pack(side="left", padx=(0, 8))
+
+        tk.Button(
+            actions,
+            text="Remove Selected",
+            command=self._on_remove_recipient,
+            bg=BG_CARD,
+            fg=COLOR_RED,
+            activebackground=BORDER_COLOR,
+            activeforeground=COLOR_RED,
+            relief="flat",
+            padx=14,
+            pady=7,
+            cursor="hand2",
+        ).pack(side="left")
+
+        tk.Button(
+            actions,
+            text="Send Test Video Alert (3s Webcam Clip)",
+            command=self._on_send_test_alert,
+            bg=COLOR_GREEN,
+            fg="#09150d",
+            activebackground="#16a34a",
+            activeforeground="#ffffff",
+            relief="flat",
+            padx=16,
+            pady=7,
+            font=("Segoe UI", 9, "bold"),
+            cursor="hand2",
+        ).pack(side="right")
+
+    def _build_settings_tab(self) -> None:
+        wrapper = tk.Frame(self.tab_settings, bg=BG_PANEL, padx=22, pady=18)
+        wrapper.pack(fill="both", expand=True, pady=(8, 0))
+
+        tk.Label(
+            wrapper,
+            text="Surveillance & Meta Cloud API v25.0 Settings",
+            bg=BG_PANEL,
+            fg=FG_TEXT,
+            font=("Segoe UI", 13, "bold"),
+        ).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 14))
+
+        # Default Alert Message
+        tk.Label(
+            wrapper,
+            text="Default Alert Message Template:",
+            bg=BG_PANEL,
+            fg=FG_TEXT,
+            font=("Segoe UI", 10, "bold"),
+        ).grid(row=1, column=0, sticky="w", pady=6)
+
+        self.default_msg_var = tk.StringVar()
+        tk.Entry(
+            wrapper,
+            textvariable=self.default_msg_var,
+            width=72,
+            bg=BG_INPUT,
+            fg=FG_TEXT,
+            insertbackground=FG_TEXT,
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=BORDER_COLOR,
+            font=("Segoe UI", 10),
+        ).grid(row=1, column=1, columnspan=2, sticky="ew", padx=(14, 0), ipady=5)
+
+        tk.Label(
+            wrapper,
+            text="Supports: {name}, {time}, {confidence}, {mode}, {duration}",
+            bg=BG_PANEL,
+            fg=FG_MUTED,
+            font=("Segoe UI", 8),
+        ).grid(row=2, column=1, columnspan=2, sticky="w", padx=(14, 0), pady=(0, 10))
+
+        # Meta Permanent Access Token (masked)
+        tk.Label(
+            wrapper,
+            text="Meta Permanent Access Token:",
+            bg=BG_PANEL,
+            fg=FG_TEXT,
+            font=("Segoe UI", 10, "bold"),
+        ).grid(row=3, column=0, sticky="w", pady=6)
+
+        self.meta_token_var = tk.StringVar()
+        self.meta_token_entry = tk.Entry(
+            wrapper,
+            textvariable=self.meta_token_var,
+            show="*",
+            width=58,
+            bg=BG_INPUT,
+            fg=FG_TEXT,
+            insertbackground=FG_TEXT,
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=BORDER_COLOR,
+            font=("Segoe UI", 10),
+        )
+        self.meta_token_entry.grid(row=3, column=1, sticky="ew", padx=(14, 8), ipady=5)
+
+        self.show_token_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(
+            wrapper,
+            text="Show",
+            variable=self.show_token_var,
+            command=self._toggle_token_visibility,
+            bg=BG_PANEL,
+            fg=FG_MUTED,
+            selectcolor=BG_INPUT,
+            activebackground=BG_PANEL,
+            activeforeground=FG_TEXT,
+        ).grid(row=3, column=2, sticky="w")
+
+        # Meta Phone Number ID
+        tk.Label(
+            wrapper,
+            text="Meta Phone Number ID (v25.0):",
+            bg=BG_PANEL,
+            fg=FG_TEXT,
+            font=("Segoe UI", 10, "bold"),
+        ).grid(row=4, column=0, sticky="w", pady=6)
+
+        self.meta_phone_id_var = tk.StringVar()
+        tk.Entry(
+            wrapper,
+            textvariable=self.meta_phone_id_var,
+            width=40,
+            bg=BG_INPUT,
+            fg=FG_TEXT,
+            insertbackground=FG_TEXT,
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=BORDER_COLOR,
+            font=("Segoe UI", 10),
+        ).grid(row=4, column=1, sticky="w", padx=(14, 0), ipady=5)
+
+        # Similarity Threshold Slider (0.40 - 0.70)
+        tk.Label(
+            wrapper,
+            text="ArcFace Similarity Threshold (0.40–0.70):",
+            bg=BG_PANEL,
+            fg=FG_TEXT,
+            font=("Segoe UI", 10, "bold"),
+        ).grid(row=5, column=0, sticky="w", pady=(14, 6))
+
+        self.threshold_var = tk.DoubleVar(value=0.50)
+        self.threshold_readout_var = tk.StringVar(value="0.50")
+
+        slider_wrap = tk.Frame(wrapper, bg=BG_PANEL)
+        slider_wrap.grid(row=5, column=1, sticky="ew", padx=(14, 0), pady=(14, 6))
+
+        ttk.Scale(
+            slider_wrap,
+            from_=0.40,
+            to=0.70,
+            orient="horizontal",
+            variable=self.threshold_var,
+            command=lambda val: self.threshold_readout_var.set(f"{float(val):.2f}"),
+        ).pack(side="left", fill="x", expand=True)
+
+        tk.Label(
+            slider_wrap,
+            textvariable=self.threshold_readout_var,
+            bg=BG_CARD,
+            fg=FG_TEXT,
+            font=("Consolas", 10, "bold"),
+            width=6,
+            pady=3,
+        ).pack(side="left", padx=(10, 0))
+
+        # Numeric timing settings
+        timing_specs = [
+            ("Non-Detection Hold Timer (seconds):", "hold_var", 6),
+            ("Sentry Grace Window (seconds):", "grace_var", 7),
+            ("Pre-Roll Buffer (seconds):", "preroll_var", 8),
+            ("Max Clip Length / Chunk (seconds):", "max_clip_var", 9),
+        ]
+        self.hold_var = tk.StringVar()
+        self.grace_var = tk.StringVar()
+        self.preroll_var = tk.StringVar()
+        self.max_clip_var = tk.StringVar()
+
+        for label_txt, attr_name, row_idx in timing_specs:
+            tk.Label(
+                wrapper,
+                text=label_txt,
+                bg=BG_PANEL,
+                fg=FG_TEXT,
+                font=("Segoe UI", 10, "bold"),
+            ).grid(row=row_idx, column=0, sticky="w", pady=6)
+
+            tk.Entry(
+                wrapper,
+                textvariable=getattr(self, attr_name),
+                width=14,
+                bg=BG_INPUT,
+                fg=FG_TEXT,
+                insertbackground=FG_TEXT,
+                relief="flat",
+                highlightthickness=1,
+                highlightbackground=BORDER_COLOR,
+                font=("Segoe UI", 10),
+            ).grid(row=row_idx, column=1, sticky="w", padx=(14, 0), ipady=4)
+
+        tk.Button(
+            wrapper,
+            text="Save Settings",
+            command=self._on_save_settings,
+            bg=ACCENT_BLUE,
+            fg="#ffffff",
+            activebackground=ACCENT_BLUE_HOVER,
+            activeforeground="#ffffff",
+            relief="flat",
+            padx=20,
+            pady=8,
+            font=("Segoe UI", 10, "bold"),
+            cursor="hand2",
+        ).grid(row=10, column=1, sticky="w", padx=(14, 0), pady=(18, 0))
+
+        wrapper.columnconfigure(1, weight=1)
+
+    # ------------------------------------------------------------------
+    # Startup Diagnostics & Thread-Safe Logging
+    # ------------------------------------------------------------------
+    def _run_startup_check(self) -> None:
+        ffmpeg_exe, ffmpeg_src = resolve_ffmpeg_exe()
+        if ffmpeg_exe:
+            msg_ff = f"Startup Check: FFmpeg ready ({ffmpeg_src}) -> {ffmpeg_exe}"
+        else:
+            msg_ff = (
+                "Startup Check WARNING: FFmpeg not found on system PATH or imageio-ffmpeg. "
+                "MP4 encoding requires ffmpeg."
+            )
+        print(msg_ff, flush=True)
+        self.log_async(msg_ff)
+
+        msg_cam = f"Startup Check: Opening local webcam index {CAMERA_INDEX} (CPU-only mode)."
+        print(msg_cam, flush=True)
+        self.log_async(msg_cam)
+
+    def log_async(self, message: str) -> None:
+        """Thread-safe log entry dispatch routed via root.after(0, ...)."""
+        ts = datetime.now().strftime("%H:%M:%S")
+        line = f"[{ts}] {message}\n"
+        try:
+            self.root.after(0, self._append_log_ui, line)
+        except Exception:
+            pass
+
+    def _append_log_ui(self, line: str) -> None:
+        if self._stop_event.is_set():
+            return
+        self.log_text.configure(state="normal")
+        self.log_text.insert("end", line)
+        # Keep log bounded to last 600 lines
+        line_count = int(self.log_text.index("end-1c").split(".")[0])
+        if line_count > 600:
+            self.log_text.delete("1.0", f"{line_count - 600}.0")
+        self.log_text.see("end")
+        self.log_text.configure(state="disabled")
+
+    def _on_database_synced(self, people_count: int, emb_count: int) -> None:
+        try:
+            self.root.after(
+                0,
+                lambda: self.identity_badge_var.set(
+                    f"Identities: {people_count} ({emb_count} embeddings)"
+                ),
+            )
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------
+    # Background Capture & Inference Loops
+    # ------------------------------------------------------------------
+    def _open_webcam(self) -> Optional[cv2.VideoCapture]:
+        # Prefer DirectShow on Windows for faster camera open/release
+        backends = [cv2.CAP_DSHOW, cv2.CAP_ANY] if sys.platform.startswith("win") else [cv2.CAP_ANY]
+        for backend in backends:
+            cap = cv2.VideoCapture(CAMERA_INDEX, backend)
+            if cap is not None and cap.isOpened():
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+                return cap
+            if cap is not None:
+                cap.release()
+        return None
+
+    def _camera_capture_loop(self) -> None:
+        cap = self._open_webcam()
+        if cap is None:
+            self.log_async(f"ERROR: Could not open local webcam cv2.VideoCapture({CAMERA_INDEX}).")
+            return
+
+        self._cap = cap
+        self._camera_ready = True
+        self.log_async(f"Webcam index {CAMERA_INDEX} opened successfully.")
+
+        while not self._stop_event.is_set():
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                time.sleep(0.03)
+                continue
+
+            with self._frame_lock:
+                self._latest_raw_frame = frame
+
+            if self._monitoring_event.is_set():
+                self.recorder.push_frame(frame)
+
+        cap.release()
+        self._cap = None
+
+    def _inference_loop(self) -> None:
+        self.tracker.initialize_models()
+        last_processed_ref: Optional[np.ndarray] = None
+
+        while not self._stop_event.is_set():
+            if not self._monitoring_event.is_set():
+                time.sleep(0.05)
+                continue
+
+            with self._frame_lock:
+                frame = self._latest_raw_frame
+
+            if frame is None or frame is last_processed_ref:
+                time.sleep(0.015)
+                continue
+
+            last_processed_ref = frame
+            frame_copy = frame.copy()
+
+            annotated, tracks = self.tracker.process_frame(frame_copy)
+
+            if not self.tracker.is_enrolling:
+                mode = str(self.config.get("mode", "watchlist"))
+                self.recorder.update_state(mode, tracks)
+
+            with self._display_lock:
+                self._latest_display_frame = annotated
+
+    # ------------------------------------------------------------------
+    # Main-Thread UI Refresh (30 FPS Canvas + Live Status Badges)
+    # ------------------------------------------------------------------
+    def _ui_refresh_tick(self) -> None:
+        if self._stop_event.is_set():
+            return
+
+        # Refresh header mode & recorder status badge
+        rec_status = self.recorder.get_status()
+        self.rec_badge_var.set(rec_status.badge_text)
+        if rec_status.state == "STOPPED":
+            self.rec_badge_lbl.configure(bg="#7f1d1d", fg="#fecaca")
+        elif rec_status.state == "CONFIRMED":
+            self.rec_badge_lbl.configure(bg=COLOR_RED, fg="#ffffff")
+        elif rec_status.state == "TENTATIVE":
+            self.rec_badge_lbl.configure(bg=COLOR_YELLOW, fg="#111111")
+        elif rec_status.state == "PAUSED":
+            self.rec_badge_lbl.configure(bg=ACCENT_BLUE, fg="#ffffff")
+        else:
+            self.rec_badge_lbl.configure(bg=BG_CARD, fg=FG_MUTED)
+
+        mode = rec_status.mode
+        if mode == "watchlist":
+            self.mode_badge_var.set("MODE: WATCHLIST")
+            self.mode_badge_lbl.configure(bg=ACCENT_BLUE, fg="#ffffff")
+        else:
+            self.mode_badge_var.set("MODE: SENTRY")
+            self.mode_badge_lbl.configure(bg=COLOR_ORANGE, fg="#111111")
+
+        # Update Cancel Scan button visibility
+        if self.tracker.is_enrolling:
+            if not self.cancel_scan_btn.winfo_ismapped():
+                self.cancel_scan_btn.pack(side="left", padx=(0, 8), after=self.enroll_btn)
+        else:
+            if self.cancel_scan_btn.winfo_ismapped():
+                self.cancel_scan_btn.pack_forget()
+
+        if not self._monitoring_event.is_set():
+            self._photo_image = None
+            self.video_label.configure(
+                image="",
+                text="Monitoring Stopped\n\nActive recording deleted. Click 'Start Monitoring' to resume.",
+            )
+        else:
+            # Render latest annotated BGR frame -> RGB -> PhotoImage
+            frame_to_show: Optional[np.ndarray] = None
+            with self._display_lock:
+                if self._latest_display_frame is not None:
+                    frame_to_show = self._latest_display_frame
+            if frame_to_show is None:
+                with self._frame_lock:
+                    if self._latest_raw_frame is not None:
+                        frame_to_show = self._latest_raw_frame
+
+            if frame_to_show is not None:
+                self._render_video_frame(frame_to_show)
+
+        self.root.after(33, self._ui_refresh_tick)
+
+    def _render_video_frame(self, frame_bgr: np.ndarray) -> None:
+        target_w = max(320, self.video_label.winfo_width())
+        target_h = max(240, self.video_label.winfo_height())
+
+        fh, fw = frame_bgr.shape[:2]
+        scale = min(target_w / float(fw), target_h / float(fh))
+        new_w = max(1, int(fw * scale))
+        new_h = max(1, int(fh * scale))
+
+        if new_w != fw or new_h != fh:
+            resized = cv2.resize(frame_bgr, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+        else:
+            resized = frame_bgr
+
+        rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
+        pil_img = Image.fromarray(rgb)
+        photo = ImageTk.PhotoImage(image=pil_img)
+        self._photo_image = photo
+        self.video_label.configure(image=photo, text="")
+
+    # ------------------------------------------------------------------
+    # GUI Actions: Tab 1 (Monitor & Enrollment)
+    # ------------------------------------------------------------------
+    def _on_toggle_monitoring(self) -> None:
+        if self._monitoring_event.is_set():
+            if self.tracker.is_enrolling:
+                self.tracker.cancel_enrollment()
+                self.recorder.set_paused(False)
+            self._monitoring_event.clear()
+            self.recorder.set_monitoring_active(False)
+            self.tracker.reset_tracks()
+            with self._display_lock:
+                self._latest_display_frame = None
+            self.toggle_monitor_btn.configure(
+                text="Start Monitoring",
+                bg=COLOR_GREEN,
+                fg="#09150d",
+                activebackground="#16a34a",
+                activeforeground="#ffffff",
+            )
+        else:
+            self.tracker.reset_tracks()
+            with self._display_lock:
+                self._latest_display_frame = None
+            self.recorder.set_monitoring_active(True)
+            self._monitoring_event.set()
+            self.toggle_monitor_btn.configure(
+                text="Stop Monitoring",
+                bg=COLOR_RED,
+                fg="#ffffff",
+                activebackground="#dc2626",
+                activeforeground="#ffffff",
+            )
+
+    def _on_mode_changed(self) -> None:
+        new_mode = self.mode_var.get()
+        self.config.update(mode=new_mode)
+        self.tracker.reset_tracks()
+        if self._monitoring_event.is_set():
+            self.recorder.reset_on_mode_change(new_mode)
+        self.log_async(f"Switched operating mode to '{new_mode.upper()}'.")
+
+    def _on_start_faceid_enroll(self) -> None:
+        if not self._monitoring_event.is_set():
+            messagebox.showinfo(
+                "Monitoring Stopped",
+                "Click 'Start Monitoring' first to run a live FaceID scan.",
+                parent=self.root,
+            )
+            return
+        if self.tracker.is_enrolling:
+            return
+        if not self._camera_ready:
+            messagebox.showwarning("Webcam Not Ready", "Wait for webcam index 0 to initialize.")
+            return
+
+        default_msg = str(self.config.get("default_alert_message", ""))
+        dlg = EnrollPersonDialog(
+            self.root,
+            title="1-Go 3-Angle FaceID Enrollment",
+            default_msg_hint=default_msg,
+        )
+        self.root.wait_window(dlg)
+        if dlg.result is None:
+            return
+
+        person_name, custom_msg = dlg.result
+        self.recorder.set_paused(True)
+        self.log_async(
+            f"Starting 1-Go FaceID Scan for '{person_name}' "
+            "(look Front, then Left, then Right)."
+        )
+
+        def _on_enroll_done(ok: bool, msg: str) -> None:
+            def _finish_ui() -> None:
+                self.recorder.set_paused(False)
+                self.tracker.reset_tracks()
+                if ok:
+                    self.log_async(f"FaceID Enrollment SUCCESS: {msg}")
+                    messagebox.showinfo("Enrollment Complete", msg, parent=self.root)
+                else:
+                    self.log_async(f"FaceID Enrollment FAILED: {msg}")
+                    messagebox.showerror("Enrollment Failed", msg, parent=self.root)
+
+            self.root.after(0, _finish_ui)
+
+        self.tracker.start_enrollment(
+            person_name=person_name,
+            custom_message=custom_msg if custom_msg else None,
+            on_complete=_on_enroll_done,
+        )
+
+    def _on_cancel_faceid_enroll(self) -> None:
+        self.tracker.cancel_enrollment()
+        self.recorder.set_paused(False)
+        self.tracker.reset_tracks()
+        self.log_async("1-Go FaceID Scan cancelled by user.")
+
+    def _on_enroll_from_file(self) -> None:
+        default_msg = str(self.config.get("default_alert_message", ""))
+        dlg = EnrollPersonDialog(
+            self.root,
+            title="Enroll from Image File",
+            default_msg_hint=default_msg,
+        )
+        self.root.wait_window(dlg)
+        if dlg.result is None:
+            return
+
+        person_name, custom_msg = dlg.result
+        img_path = filedialog.askopenfilename(
+            parent=self.root,
+            title=f"Select Face Image for {person_name}",
+            filetypes=[
+                ("Image Files", "*.jpg *.jpeg *.png *.bmp *.webp"),
+                ("All Files", "*.*"),
+            ],
+        )
+        if not img_path:
+            return
+
+        self.log_async(f"Enrolling '{person_name}' from file {Path(img_path).name}...")
+
+        def _worker() -> None:
+            ok, msg = self.database.enroll_from_image_file(
+                raw_name=person_name,
+                image_path=img_path,
+                custom_message=custom_msg if custom_msg else None,
+            )
+
+            def _done_ui() -> None:
+                if ok:
+                    self.log_async(f"Image Enrollment SUCCESS: {msg}")
+                    messagebox.showinfo("Enrollment Complete", msg, parent=self.root)
+                else:
+                    self.log_async(f"Image Enrollment FAILED: {msg}")
+                    messagebox.showerror("Enrollment Failed", msg, parent=self.root)
+
+            self.root.after(0, _done_ui)
+
+        threading.Thread(target=_worker, name="Sentra-FileEnroll", daemon=True).start()
+
+    def _on_open_faces_folder(self) -> None:
+        KNOWN_FACES_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            if hasattr(os, "startfile"):
+                os.startfile(str(KNOWN_FACES_DIR))  # type: ignore[attr-defined]
+            else:
+                messagebox.showinfo("Faces Folder", str(KNOWN_FACES_DIR), parent=self.root)
+        except Exception as exc:
+            messagebox.showerror("Error", f"Could not open folder: {exc}", parent=self.root)
+
+    # ------------------------------------------------------------------
+    # GUI Actions: Tab 2 (Recipients)
+    # ------------------------------------------------------------------
+    def _refresh_recipients_tree(self) -> None:
+        for item in self.recipients_tree.get_children():
+            self.recipients_tree.delete(item)
+
+        recipients = self.config.get("recipients", [])
+        for idx, rec in enumerate(recipients):
+            label = rec.get("label") or "Recipient"
+            phone = rec.get("phone") or ""
+            status = "Enabled" if rec.get("enabled", True) else "Disabled"
+            self.recipients_tree.insert("", "end", iid=str(idx), values=(label, phone, status))
+
+    def _on_add_recipient(self) -> None:
+        phone = sanitize_phone_display(self.new_phone_var.get())
+        label = self.new_label_var.get().strip() or "WhatsApp Contact"
+
+        if not PHONE_VALIDATE_RE.match(phone):
+            messagebox.showwarning(
+                "Invalid Phone Number",
+                "Enter a valid phone number in +CountryCode format (e.g. +923001234567).",
+                parent=self.root,
+            )
+            return
+
+        recipients = list(self.config.get("recipients", []))
+        if any(r.get("phone") == phone for r in recipients):
+            messagebox.showinfo("Duplicate", f"{phone} is already in the recipients list.", parent=self.root)
+            return
+
+        recipients.append({"phone": phone, "label": label, "enabled": True})
+        self.config.update(recipients=recipients)
+        self.new_phone_var.set("")
+        self.new_label_var.set("")
+        self._refresh_recipients_tree()
+        self.log_async(f"Added WhatsApp recipient: {label} ({phone}).")
+
+    def _on_toggle_recipient(self) -> None:
+        sel = self.recipients_tree.selection()
+        if not sel:
+            return
+        idx = int(sel[0])
+        recipients = list(self.config.get("recipients", []))
+        if 0 <= idx < len(recipients):
+            recipients[idx]["enabled"] = not recipients[idx].get("enabled", True)
+            self.config.update(recipients=recipients)
+            self._refresh_recipients_tree()
+            state_str = "Enabled" if recipients[idx]["enabled"] else "Disabled"
+            self.log_async(f"Recipient {recipients[idx]['phone']} -> {state_str}.")
+
+    def _on_remove_recipient(self) -> None:
+        sel = self.recipients_tree.selection()
+        if not sel:
+            return
+        idx = int(sel[0])
+        recipients = list(self.config.get("recipients", []))
+        if 0 <= idx < len(recipients):
+            removed = recipients.pop(idx)
+            self.config.update(recipients=recipients)
+            self._refresh_recipients_tree()
+            self.log_async(f"Removed WhatsApp recipient: {removed.get('phone')}.")
+
+    def _on_send_test_alert(self) -> None:
+        ok, msg = self.recorder.trigger_test_video_alert(duration_seconds=3.0)
+        if ok:
+            self.log_async(msg)
+        else:
+            messagebox.showwarning("Test Video Alert", msg, parent=self.root)
+
+    # ------------------------------------------------------------------
+    # GUI Actions: Tab 3 (Settings)
+    # ------------------------------------------------------------------
+    def _toggle_token_visibility(self) -> None:
+        self.meta_token_entry.configure(show="" if self.show_token_var.get() else "*")
+
+    def _load_settings_into_ui(self) -> None:
+        snap = self.config.get_snapshot()
+        self.default_msg_var.set(str(snap.get("default_alert_message", "")))
+        self.meta_token_var.set(str(snap.get("meta_access_token", "")))
+        self.meta_phone_id_var.set(str(snap.get("meta_phone_number_id", "1550573138130851")))
+
+        thresh = float(snap.get("similarity_threshold", 0.50))
+        self.threshold_var.set(thresh)
+        self.threshold_readout_var.set(f"{thresh:.2f}")
+
+        self.hold_var.set(str(snap.get("hold_seconds", 10.0)))
+        self.grace_var.set(str(snap.get("sentry_grace_seconds", 2.0)))
+        self.preroll_var.set(str(snap.get("preroll_seconds", 3.0)))
+        self.max_clip_var.set(str(snap.get("max_clip_seconds", 60.0)))
+
+    def _on_save_settings(self) -> None:
+        try:
+            threshold = max(0.40, min(0.70, round(float(self.threshold_var.get()), 2)))
+            hold_secs = max(1.0, float(self.hold_var.get()))
+            grace_secs = max(0.2, float(self.grace_var.get()))
+            preroll_secs = max(0.0, float(self.preroll_var.get()))
+            max_clip_secs = max(10.0, float(self.max_clip_var.get()))
+        except ValueError:
+            messagebox.showerror(
+                "Invalid Input",
+                "Timing controls must be valid numbers.",
+                parent=self.root,
+            )
+            return
+
+        default_msg = self.default_msg_var.get().strip()
+        if not default_msg:
+            messagebox.showwarning(
+                "Empty Default Message",
+                "Default alert message cannot be empty.",
+                parent=self.root,
+            )
+            return
+
+        self.config.update(
+            default_alert_message=default_msg,
+            meta_access_token=self.meta_token_var.get().strip(),
+            meta_phone_number_id=self.meta_phone_id_var.get().strip(),
+            similarity_threshold=threshold,
+            hold_seconds=hold_secs,
+            sentry_grace_seconds=grace_secs,
+            preroll_seconds=preroll_secs,
+            max_clip_seconds=max_clip_secs,
+        )
+        self.threshold_readout_var.set(f"{threshold:.2f}")
+        self.log_async(
+            f"Settings saved (threshold={threshold:.2f}, hold={hold_secs:.1f}s, "
+            f"grace={grace_secs:.1f}s, preroll={preroll_secs:.1f}s, max_clip={max_clip_secs:.0f}s)."
+        )
+        messagebox.showinfo("Settings Saved", "Configuration saved to sentra_config.json.", parent=self.root)
+
+    # ------------------------------------------------------------------
+    # Clean Shutdown
+    # ------------------------------------------------------------------
+    def on_close(self) -> None:
+        if self._stop_event.is_set():
+            return
+        self._stop_event.set()
+
+        if self._capture_thread.is_alive():
+            self._capture_thread.join(timeout=2.5)
+        if self._inference_thread.is_alive():
+            self._inference_thread.join(timeout=2.5)
+
+        self.database.stop_auto_sync()
+        self.recorder.stop()
+        self.notifier.stop()
+
+        if self._cap is not None:
+            try:
+                self._cap.release()
+            except Exception:
+                pass
+
+        self.root.destroy()
+
+
+def main() -> None:
+    root = tk.Tk()
+    SentraApp(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
